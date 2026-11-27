@@ -21,6 +21,9 @@ struct PergolaApp: App {
             Button("Settings…") { AppDelegate.openSettings() }
                 .keyboardShortcut(",")
             Divider()
+            Toggle("Open at Login", isOn: Binding(get: { LoginItem.shared.wanted },
+                                                  set: { LoginItem.shared.setEnabled($0) }))
+            Divider()
             Button("Quit Pergola") { NSApp.terminate(nil) }
                 .keyboardShortcut("q")
         } label: {

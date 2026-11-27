@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import CoreImage
 import IOKit.pwr_mgt
 
 // MARK: - SkyLight (private): put a window on the lock screen
@@ -111,6 +112,15 @@ final class LockScreenController {
         }
         wnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.displaysAsleep = false; self?.updateKeepAwake() }
+        }
+        // Debug: PERGOLA_LOCK_DEMO=lyrics|close cycles the lyrics or the big view every 3 s in the preview.
+        if let demo = ProcessInfo.processInfo.environment["PERGOLA_LOCK_DEMO"] {
+            Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if demo == "lyrics" { Prefs.d.set(!Prefs.d.bool(forKey: Prefs.lockLyrics), forKey: Prefs.lockLyrics) }
+                    else { self?.model.ui.lockBig.toggle() }
+                }
+            }
         }
         // Debug: PERGOLA_LOCK_PREVIEW=1 shows the lock-screen layout over the desktop.
         if ProcessInfo.processInfo.environment["PERGOLA_LOCK_PREVIEW"] != nil {
@@ -239,26 +249,29 @@ enum LockSounds {
 struct LockScreenView: View {
     @Environment(AppModel.self) private var model
     @AppStorage(Prefs.lockLyrics) private var showLyrics = true
+    /// Shared by both layouts: the cover and the glass player travel between them instead of
+    /// fading, so closing the big view drops the player back into its place above the login.
+    @Namespace private var lockNS
 
     var body: some View {
         ZStack {
             if model.ui.lockBig && model.player.hasTrack {
-                LockBigArtView()
-                    .transition(.opacity.combined(with: .scale(scale: 1.03)))
+                LockBigArtView(ns: lockNS)
+                    .transition(.opacity)
             } else {
                 standard
-                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                    .transition(.opacity)
             }
         }
         .environment(\.colorScheme, .dark)
-        .animation(.spring(duration: 0.6, bounce: 0.12), value: model.ui.lockBig)
+        .animation(.spring(duration: 0.65, bounce: 0.16), value: model.ui.lockBig)
     }
 
     /// Just the player card, in the lower part of the screen above the login.
     private var standard: some View {
         GeometryReader { geo in
             if model.player.hasTrack {
-                LockPlayerCard()
+                LockPlayerCard(ns: lockNS)
                     .position(x: geo.size.width / 2, y: geo.size.height * 0.7)
                     .transition(AnyTransition(.blurReplace).combined(with: .scale(scale: 0.95)))
             }
@@ -330,6 +343,8 @@ private struct RealGlass<S: Shape>: ViewModifier {
 
 struct LockPlayerCard: View {
     @Environment(AppModel.self) private var model
+    /// When set, the cover and the card move to and from the big view's cover and player.
+    var ns: Namespace.ID? = nil
     @AppStorage(Prefs.lockGlassArt) private var glassArt = true
     @AppStorage(Prefs.colorMatch) private var colorMatch = true
 
@@ -341,6 +356,7 @@ struct LockPlayerCard: View {
             HStack(spacing: 14) {
                 Button { model.ui.lockBig = true } label: {
                     LockArt(size: 64, radius: 13, glass: glassArt)
+                        .lockMatched("art", ns)
                 }
                 .buttonStyle(PressStyle())
                 .help("Show big album art")
@@ -367,6 +383,7 @@ struct LockPlayerCard: View {
         .padding(.vertical, 18)
         .frame(width: 360)
         .modifier(LockGlass(radius: 32, fromWallpaper: true))
+        .lockMatched("player", ns)
     }
 }
 
@@ -379,6 +396,8 @@ struct LockArt: View {
     /// Show the whole cover in its own shape (wider or taller covers aren't cropped to a square);
     /// `size` is then its longer side.
     var wholeCover = false
+    /// A soft drop shadow under the card, as on a cover lying on the art (the enlarged view).
+    var shadow = false
 
     /// The art's frame: square, or the cover's own proportions when it's shown whole.
     static func frame(for image: NSImage?, size: CGFloat, wholeCover: Bool) -> CGSize {
@@ -405,14 +424,25 @@ struct LockArt: View {
                 }
             }
             .background(ArtGlow(color: player.artwork == nil ? .black : player.accent, radius: radius,
-                                blur: size * 0.12, y: size * 0.05, opacity: 0.45))
+                                blur: size * 0.12, y: size * 0.05, opacity: shadow ? 0 : 0.45))
+            .background {
+                if shadow {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(.black.opacity(0.45))
+                        .blur(radius: 26)
+                        .offset(y: 14)
+                }
+            }
     }
 }
 
-/// The lock screen's enlarged album-art view. The background becomes the album art; two buttons on
-/// the far left close it and toggle lyrics; with lyrics on, the art slides left and lyrics run beside it.
+/// The lock screen's enlarged album-art view. The cover fills the whole screen behind everything,
+/// a clock tinted from the art sits at the top, the cover itself is a card in the middle and a small
+/// glass player sits under it. Two buttons left of the cover go back to the small card and toggle
+/// lyrics; with lyrics on, the cover moves left and the lyrics run beside it.
 struct LockBigArtView: View {
     @Environment(AppModel.self) private var model
+    var ns: Namespace.ID? = nil
     @AppStorage(Prefs.lockLyrics) private var lyricsOn = true
     @AppStorage(Prefs.lockGlassArt) private var glassArt = true
     @AppStorage(Prefs.colorMatch) private var colorMatch = true
@@ -421,23 +451,19 @@ struct LockBigArtView: View {
 
     var body: some View {
         GeometryReader { geo in
+            // The cover card scales with the screen: about a quarter of its width.
+            let side = min(560, max(380, (geo.size.width * 0.275).rounded()))
             ZStack {
-                // The album art becomes the background, fading out above the password field.
-                ArtWash(image: player.artwork)
-                    .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.68),
-                                                 .init(color: .clear, location: 0.84)],
-                                         startPoint: .top, endPoint: .bottom))
+                LockArtBackdrop(image: player.artwork)
                     .ignoresSafeArea()
 
-                // Fixed positions: clock at the top, player just above centre, and the bottom fifth
-                // left clear for macOS's user picture and password field.
-                LockClock()
+                LockClock(tint: colorMatch ? player.accent : .white)
                     .fixedSize()
-                    .position(x: geo.size.width / 2, y: geo.size.height * 0.05 + 84)
-                content
+                    .position(x: geo.size.width / 2, y: geo.size.height * 0.155)
+                content(side: side)
                     .fixedSize()
-                    .position(x: geo.size.width / 2, y: geo.size.height * 0.528)
-                // The art background also covers macOS's own battery icon, so show one in its place.
+                    .position(x: geo.size.width / 2, y: geo.size.height * 0.47)
+                // The art covers macOS's own battery icon, so show one in its place.
                 if model.battery.hasBattery {
                     LockBattery(battery: model.battery)
                         .fixedSize()
@@ -448,69 +474,55 @@ struct LockBigArtView: View {
         .foregroundStyle(.white)
     }
 
-    private var content: some View {
-        let tint = colorMatch ? player.accent : .white
+    /// The cover (whose middle is this view's middle), with the player hanging under it, the side
+    /// buttons to its left and, with lyrics on, the lyrics beside it.
+    private func content(side: CGFloat) -> some View {
         // Still loading counts as having lyrics, so the art doesn't slide to the middle and back on
         // every track change while the next song's lyrics are fetched.
         let hasLyrics = model.lyrics.hasSynced || model.lyrics.plain != nil || model.lyrics.loading
         let showLyrics = lyricsOn && hasLyrics
-        let artFrame = LockArt.frame(for: player.artwork, size: 490, wholeCover: true)
-        // Only the art column and the lyrics are centred on screen; the two side buttons float just
-        // left of the art, and the lyrics line up with the middle of the art (not the whole column).
-        return HStack(alignment: .artMiddle, spacing: showLyrics ? 72 : 0) {
-            VStack(spacing: 16) {
-                LockArt(size: 490, radius: 37, glass: glassArt, wholeCover: true)
-                    .alignmentGuide(.artMiddle) { $0[VerticalAlignment.center] }
-                    .scaleEffect(player.isPlaying ? 1 : 0.94)
-                    .animation(.spring(duration: 0.55, bounce: 0.3), value: player.isPlaying)
-                VStack(spacing: 3) {
-                    MarqueeText(text: player.title, alignment: .center)
-                        .font(.system(size: 28, weight: .bold))
-                        .frame(height: 35)
-                    Text(player.artist)
-                        .font(.system(size: 21, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.7))
-                        .lineLimit(1)
+        let art = LockArt.frame(for: player.artwork, size: side, wholeCover: true)
+        return HStack(spacing: showLyrics ? 80 : 0) {
+            LockArt(size: side, radius: 12, glass: glassArt, wholeCover: true, shadow: true)
+                .lockMatched("art", ns)
+                .scaleEffect(player.isPlaying ? 1 : 0.94)
+                .animation(.spring(duration: 0.55, bounce: 0.3), value: player.isPlaying)
+                .frame(width: max(art.width, 340), height: art.height)
+                // Hung outside the layout, so the cover alone decides where the middle is.
+                .overlay(alignment: .top) {
+                    LockMiniPlayer(player: player, tint: colorMatch ? player.accent : .white)
+                        .frame(width: 340)
+                        .lockMatched("player", ns)
+                        // Placed by layout (not an offset), so the shared move knows where it really is.
+                        .alignmentGuide(.top) { $0[.top] - art.height - 18 }
                 }
-                ProgressBar(player: player, tint: tint)
-                HStack(spacing: 0) {
-                    ShuffleButton(player: player, size: 22, tint: .white)
-                        .opacity(player.hasModes ? 1 : 0).allowsHitTesting(player.hasModes)
-                    Spacer()
-                    ControlButton(symbol: "backward.fill", size: 28) { player.previous() }
-                    Spacer()
-                    ControlButton(symbol: player.isPlaying ? "pause.fill" : "play.fill", size: 44) { player.playPause() }
-                    Spacer()
-                    ControlButton(symbol: "forward.fill", size: 28) { player.next() }
-                    Spacer()
-                    RepeatButton(player: player, size: 22, tint: .white)
-                        .opacity(player.hasModes ? 1 : 0).allowsHitTesting(player.hasModes)
+                .overlay(alignment: .leading) {
+                    sideControls
+                        .offset(x: (max(art.width, 340) - art.width) / 2 - 76)
                 }
-                .padding(.horizontal, 6)
-                LockVolumeSlider()
-                    .padding(.top, 2)
-            }
-            .frame(width: 490)
-            .overlay(alignment: .topLeading) {
-                sideControls
-                    .frame(height: artFrame.height)
-                    .alignmentGuide(.leading) { $0.width + 30 }
-            }
             if showLyrics {
-                SyncedLyricsView(lyrics: model.lyrics, player: player, fontSize: 38, visibleLines: 8)
-                .frame(width: 680, height: 600)
-                .alignmentGuide(.artMiddle) { $0[VerticalAlignment.center] }
-                .shadow(color: .black.opacity(0.25), radius: 10)
-                .transition(AnyTransition(.blurReplace).combined(with: .move(edge: .trailing)))
+                SyncedLyricsView(lyrics: model.lyrics, player: player, fontSize: 36, visibleLines: 8)
+                    .frame(width: 640, height: 600)
+                    .shadow(color: .black.opacity(0.25), radius: 10)
+                    // In: once the cover has mostly made room, they come into focus where they'll stay.
+                    // Out: they clear first, before the cover moves back over their place.
+                    .transition(.asymmetric(
+                        insertion: .modifier(active: LyricsReveal(progress: 0), identity: LyricsReveal(progress: 1))
+                            .animation(.smooth(duration: 0.45).delay(0.26)),
+                        removal: .modifier(active: LyricsReveal(progress: 0), identity: LyricsReveal(progress: 1))
+                            .animation(.easeOut(duration: 0.16))))
             }
         }
-        .animation(.spring(duration: 0.6, bounce: 0.15), value: showLyrics)
+        .animation(showLyrics ? .spring(duration: 0.55, bounce: 0.12) : .spring(duration: 0.55, bounce: 0.12).delay(0.1),
+                   value: showLyrics)
     }
 
     private var sideControls: some View {
         VStack(spacing: 8) {
             sideButton("arrow.down.right.and.arrow.up.left", active: false, help: "Smaller") { model.ui.lockBig = false }
-            sideButton("quote.bubble.fill", active: lyricsOn, help: "Lyrics") { lyricsOn.toggle() }
+            sideButton(lyricsOn ? "quote.bubble.fill" : "quote.bubble", active: lyricsOn, help: lyricsOn ? "Hide Lyrics" : "Show Lyrics") {
+                lyricsOn.toggle()
+            }
         }
         .padding(5)
         .background(Capsule().fill(.black.opacity(0.22)))
@@ -522,9 +534,11 @@ struct LockBigArtView: View {
             Image(systemName: symbol)
                 .font(.system(size: 18, weight: .bold))
                 .foregroundStyle(active ? .black : .white.opacity(0.9))
+                .contentTransition(.symbolEffect(.replace.offUp))
                 .frame(width: 42, height: 42)
                 .background(Circle().fill(active ? Color.white : .white.opacity(0.14)))
                 .contentShape(Circle())
+                .animation(.smooth(duration: 0.3), value: active)
         }
         .buttonStyle(PressStyle())
         .help(help)
@@ -551,24 +565,141 @@ struct LockBattery: View {
     }
 }
 
-/// The art background covers macOS's own clock, so the big view draws its own in the same spot.
+/// The art background covers macOS's own clock, so the big view draws its own in the same spot,
+/// lit in the art's colours: pale at the top, deeper at the bottom, like tinted glass.
 struct LockClock: View {
+    var tint: Color = .white
+
     var body: some View {
+        let top = Color.white.mix(with: tint, by: 0.22)
+        let bottom = Color.white.mix(with: tint, by: 0.5)
         TimelineView(.everyMinute) { ctx in
-            VStack(spacing: 2) {
-                Text(ctx.date, format: .dateTime.weekday(.wide).month(.wide).day())
-                    .font(.system(size: 26, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.9))
+            VStack(spacing: -4) {
+                Text(ctx.date, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day())
+                    .font(.system(size: 25, weight: .semibold))
+                    .foregroundStyle(top.opacity(0.95))
                 Text(ctx.date, format: .dateTime.hour(.defaultDigits(amPM: .omitted)).minute())
-                    .font(.system(size: 132, weight: .bold))
+                    .font(.system(size: 124, weight: .bold))
                     .tracking(-2)
-                    .foregroundStyle(.white.opacity(0.92))
+                    .foregroundStyle(LinearGradient(colors: [top, bottom], startPoint: .top, endPoint: .bottom))
+                    // A thin bright edge along the top of the digits, as on glass.
+                    .overlay {
+                        Text(ctx.date, format: .dateTime.hour(.defaultDigits(amPM: .omitted)).minute())
+                            .font(.system(size: 124, weight: .bold))
+                            .tracking(-2)
+                            .foregroundStyle(LinearGradient(colors: [.white.opacity(0.55), .clear], startPoint: .top, endPoint: .init(x: 0.5, y: 0.35)))
+                            .blendMode(.plusLighter)
+                    }
             }
-            .shadow(color: .black.opacity(0.2), radius: 10)
+            .shadow(color: .black.opacity(0.28), radius: 14, y: 4)
+            .animation(.smooth(duration: 0.8), value: tint)
         }
     }
 }
 
+/// The enlarged view's backdrop: the cover itself, filling the screen, softened only a little and
+/// darkened towards the edges, so it still reads as the artwork.
+struct LockArtBackdrop: View {
+    var image: NSImage?
+
+    var body: some View {
+        ZStack {
+            Color.black
+            if let image {
+                Image(nsImage: LockBackdropCache.backdrop(for: image))
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fill)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .id(ObjectIdentifier(image))
+                    .transition(.opacity.animation(.easeInOut(duration: 0.8)))
+            }
+            // A vignette, and a little more shade at the bottom for macOS's password field.
+            GeometryReader { geo in
+                RadialGradient(colors: [.clear, .black.opacity(0.5)], center: .center,
+                               startRadius: geo.size.height * 0.3, endRadius: max(geo.size.width, geo.size.height) * 0.72)
+            }
+            LinearGradient(stops: [.init(color: .black.opacity(0.1), location: 0), .init(color: .clear, location: 0.3),
+                                   .init(color: .clear, location: 0.7), .init(color: .black.opacity(0.35), location: 1)],
+                           startPoint: .top, endPoint: .bottom)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+    }
+}
+
+/// Makes and keeps the lightly blurred, slightly darkened full-screen copies of covers.
+@MainActor
+enum LockBackdropCache {
+    private static var cache: [(source: NSImage, backdrop: NSImage)] = []
+    private static let context = CIContext(options: [.useSoftwareRenderer: false])
+
+    static func backdrop(for source: NSImage) -> NSImage {
+        if let hit = cache.first(where: { $0.source === source }) { return hit.backdrop }
+        guard let cg = ArtResampler.image(source, pixels: 1024).cgImage(forProposedRect: nil, context: nil, hints: nil) else { return source }
+        let input = CIImage(cgImage: cg)
+        let soft = input.clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 3.5])
+            .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.05, kCIInputBrightnessKey: -0.2,
+                                                            kCIInputContrastKey: 0.92])
+            .cropped(to: input.extent)
+        guard let out = context.createCGImage(soft, from: soft.extent) else { return source }
+        let backdrop = NSImage(cgImage: out, size: NSSize(width: out.width, height: out.height))
+        cache.append((source, backdrop))
+        if cache.count > 4 { cache.removeFirst() }
+        return backdrop
+    }
+}
+
+/// The small glass player under the enlarged cover: the song, its progress, the controls and volume.
+struct LockMiniPlayer: View {
+    var player: NowPlaying
+    var tint: Color
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        VStack(spacing: 8) {
+            ZStack {
+                VStack(spacing: 1) {
+                    MarqueeText(text: player.title, alignment: .center)
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(height: 18)
+                    Text(player.artist)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 30)
+                PlayingIndicator(barCount: 5)
+                    .frame(width: 20, height: 11)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            ProgressBar(player: player, tint: tint)
+            HStack(spacing: 0) {
+                ShuffleButton(player: player, size: 15, tint: .white)
+                    .opacity(player.hasModes ? 1 : 0).allowsHitTesting(player.hasModes)
+                Spacer()
+                ControlButton(symbol: "backward.fill", size: 19) { player.previous() }
+                Spacer()
+                ControlButton(symbol: player.isPlaying ? "pause.fill" : "play.fill", size: 27) { player.playPause() }
+                Spacer()
+                ControlButton(symbol: "forward.fill", size: 19) { player.next() }
+                Spacer()
+                RepeatButton(player: player, size: 15, tint: .white)
+                    .opacity(player.hasModes ? 1 : 0).allowsHitTesting(player.hasModes)
+            }
+            LockVolumeSlider()
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 13)
+        .padding(.bottom, 10)
+        .background(shape.fill(.black.opacity(0.16)))
+        .glassEffect(.clear, in: shape)
+        .overlay(shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.06), .white.opacity(0.16)],
+                                                   startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1))
+    }
+}
 
 extension VerticalAlignment {
     /// The vertical middle of the big album art, so the lyrics beside it centre on the art itself.
@@ -645,5 +776,24 @@ struct LockVolumeSlider: View {
         level = value
         if muted && value > 0 { muted = false; SystemVolume.muted = false }
         SystemVolume.level = Float(value)
+    }
+}
+
+/// Lyrics coming in: faint, a touch small and low, and out of focus; they settle into place.
+private struct LyricsReveal: ViewModifier {
+    var progress: Double
+    func body(content: Content) -> some View {
+        content
+            .opacity(progress)
+            .blur(radius: (1 - progress) * 8)
+            .scaleEffect(0.97 + 0.03 * progress, anchor: .leading)
+            .offset(y: (1 - progress) * 10)
+    }
+}
+
+extension View {
+    /// Shares this view's place with its twin in the other lock-screen layout, when there is one.
+    @ViewBuilder func lockMatched(_ id: String, _ ns: Namespace.ID?) -> some View {
+        if let ns { matchedGeometryEffect(id: id, in: ns) } else { self }
     }
 }
