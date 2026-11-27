@@ -248,10 +248,13 @@ struct PlayingIndicator: View {
 /// Buttons sink slightly under your finger and spring back.
 struct PressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
+        // The press spring drives only the squeeze. Applied to the whole label it also took over any
+        // move that happened with the click (the lyrics button shot ahead of the cover it rides on).
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.84 : 1)
-            .opacity(configuration.isPressed ? 0.75 : 1)
-            .animation(.spring(response: 0.22, dampingFraction: 0.6), value: configuration.isPressed)
+            .animation(.spring(response: 0.22, dampingFraction: 0.6)) {
+                $0.scaleEffect(configuration.isPressed ? 0.84 : 1)
+                    .opacity(configuration.isPressed ? 0.75 : 1)
+            }
     }
 }
 

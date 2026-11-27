@@ -449,6 +449,12 @@ struct LockBigArtView: View {
 
     private var player: NowPlaying { model.player }
 
+    /// How the cover (and the lyrics button with it) moves when lyrics turn on or off. Going off, it
+    /// waits a moment for the lyrics to clear first.
+    static func lyricsMotion(on: Bool) -> Animation {
+        on ? .spring(duration: 0.55, bounce: 0.12) : .spring(duration: 0.55, bounce: 0.12).delay(0.1)
+    }
+
     var body: some View {
         GeometryReader { geo in
             // The cover card scales with the screen: about a quarter of its width.
@@ -513,14 +519,13 @@ struct LockBigArtView: View {
                             .animation(.easeOut(duration: 0.16))))
             }
         }
-        .animation(showLyrics ? .spring(duration: 0.55, bounce: 0.12) : .spring(duration: 0.55, bounce: 0.12).delay(0.1),
-                   value: showLyrics)
+        .animation(Self.lyricsMotion(on: showLyrics), value: showLyrics)
     }
 
     private var sideControls: some View {
         VStack(spacing: 8) {
             sideButton("arrow.down.right.and.arrow.up.left", active: false, help: "Smaller") { model.ui.lockBig = false }
-            sideButton(lyricsOn ? "quote.bubble.fill" : "quote.bubble", active: lyricsOn, help: lyricsOn ? "Hide Lyrics" : "Show Lyrics") {
+            sideButton("quote.bubble.fill", active: lyricsOn, help: "Lyrics") {
                 lyricsOn.toggle()
             }
         }
@@ -530,18 +535,48 @@ struct LockBigArtView: View {
     }
 
     private func sideButton(_ symbol: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(active ? .black : .white.opacity(0.9))
-                .contentTransition(.symbolEffect(.replace.offUp))
-                .frame(width: 42, height: 42)
-                .background(Circle().fill(active ? Color.white : .white.opacity(0.14)))
-                .contentShape(Circle())
-                .animation(.smooth(duration: 0.3), value: active)
-        }
-        .buttonStyle(PressStyle())
-        .help(help)
+        LockSideButton(symbol: symbol, active: active, action: action)
+            .help(help)
+    }
+}
+
+/// One of the round buttons beside the big cover. A plain view that's tapped rather than a `Button`:
+/// a clicked `Button` was redrawn outside the cover's motion, so it landed in its new place at once
+/// while everything around it slid there.
+private struct LockSideButton: View {
+    var symbol: String
+    var active: Bool
+    var action: () -> Void
+    @GestureState private var pressed = false
+
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 18, weight: .bold))
+            .foregroundStyle(active ? .black : .white.opacity(0.9))
+            .frame(width: 42, height: 42)
+            .background {
+                // The white fills in from the middle, in the same motion as the cover.
+                ZStack {
+                    Circle().fill(.white.opacity(0.14))
+                    Circle().fill(.white)
+                        .scaleEffect(active ? 1 : 0.4)
+                        .opacity(active ? 1 : 0)
+                }
+            }
+            .contentShape(Circle())
+            // The same squeeze as Pergola's other buttons, on its own spring.
+            .animation(.spring(response: 0.22, dampingFraction: 0.6)) {
+                $0.scaleEffect(pressed ? 0.84 : 1).opacity(pressed ? 0.75 : 1)
+            }
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($pressed) { _, state, _ in state = true }
+                .onEnded { value in
+                    // Like a button: it counts if the pointer is let go still on it.
+                    if hypot(value.location.x - 21, value.location.y - 21) <= 26 { action() }
+                })
+            .accessibilityElement()
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { action() }
     }
 }
 
