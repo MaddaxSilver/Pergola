@@ -432,15 +432,24 @@ struct NotchWing: View {
             // A coin toss borrows both wings: the coin spins where the ring goes, the result lands here.
             CoinResult(heads: coin.heads).id(coin.toss)
         } else if let activity = model.activities.current, activity.hasClock {
-            // A call or timer takes both wings, even over music: its icon here, its time opposite.
-            ActivityGlyph(activity: activity, size: 15)
+            // A call or timer keeps its time opposite. This side is its icon, unless something else
+            // is going on: then that shows here (the album art, or the other task's icon).
+            switch model.clockCompanion {
+            case .music? where music: art
+            case .activity(let other)?: ActivityGlyph(activity: other, size: 14)
+            default: ActivityGlyph(activity: activity, size: 15)
+            }
         } else if music, model.showsMusicWings {
-            ArtworkView(image: model.player.artwork, cornerRadius: 5)
-                .frame(width: ui.notchSize.height - 10, height: ui.notchSize.height - 10)
-                .offset(x: -1) // a hair away from the hardware notch
+            art
         } else if let activity = model.activities.current {
             ActivityGlyph(activity: activity, size: 14)
         }
+    }
+
+    private var art: some View {
+        ArtworkView(image: model.player.artwork, cornerRadius: 5)
+            .frame(width: ui.notchSize.height - 10, height: ui.notchSize.height - 10)
+            .offset(x: -1) // a hair away from the hardware notch
     }
 
     @ViewBuilder private var right: some View {

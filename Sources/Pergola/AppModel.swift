@@ -284,6 +284,18 @@ final class AppModel {
             && (player.isPlaying || !Prefs.d.bool(forKey: Prefs.collapseOnPause))
     }
 
+    /// What else is going on while a call or timer holds the closed notch. The call keeps its time
+    /// on the right; this gets the left side, so music or another task isn't hidden behind it.
+    enum ClockCompanion { case music, activity(LiveActivity) }
+    var clockCompanion: ClockCompanion? {
+        guard let clock = activities.current, clock.hasClock else { return nil }
+        if showsMusicWings { return .music }
+        return activities.items
+            .filter { $0.id != clock.id && !$0.ambient }
+            .max { $0.updated < $1.updated }
+            .map { .activity($0) }
+    }
+
     /// Whether the closed notch has wings at all (music, or another app's activity).
     var showsWings: Bool { showsMusicWings || activities.current != nil || coin != nil }
     /// A coin toss in flight or just landed: it borrows both wings for a few seconds.
