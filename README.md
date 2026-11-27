@@ -98,6 +98,7 @@ off in Settings › Integrations.
 | `PERGOLA_PEEK=volume|brightness|focus|output|airpods|charging|vpn|hotspot|usb|usb-off|claude|claude-long|coin` | Show that overlay for 60 s |
 | `PERGOLA_LOCK_PREVIEW=1` | Show the lock-screen layout over the desktop |
 | `PERGOLA_LOCK_DEMO=lyrics|close` | With the preview: toggle the lyrics, or the big view, every 3 s |
+| `PERGOLA_LOCK_SLOW=<factor>` | Play the lock screen's bubble pop in slow motion |
 | `PERGOLA_SETTINGS_PAGE=<page>` | Open Settings on a page |
 | `PERGOLA_POP_DEMO=1` | With the Files page open, the first file pops every two seconds (it stays in the tray) |
 | `PERGOLA_STRESS=<cycles>` | Run the animation stress test that many times and print frame timings |

@@ -275,7 +275,9 @@ struct LockScreenView: View {
     /// The art backdrop of a big view that just closed, popping (see `BubblePop`), and where its
     /// cover was (the bubble forms around it).
     @State private var popping: (image: NSImage?, start: Date, coverShift: CGFloat)?
-    private static var popLength: Double { TrayPops.length }
+    /// Debug: PERGOLA_LOCK_SLOW=<factor> plays the pop in slow motion.
+    private static let slow = Double(ProcessInfo.processInfo.environment["PERGOLA_LOCK_SLOW"] ?? "") ?? 1
+    private static var popLength: Double { BubblePop.length * slow }
     /// The media's entrance each time the lock screen is shown.
     @State private var entered = true
 
@@ -905,37 +907,51 @@ extension View {
     }
 }
 
-/// The big view closing, the way a file pops out of the tray: a bubble of clear glass swells around
-/// the cover, then bursts into glass droplets, and the art behind goes with it. Same timings as the
-/// tray (`TrayPops`).
+/// The big view closing with a bubble that breaks like a real one. A clear glass bubble swells around
+/// the cover; then it tears open at one point on its edge and the hole races across it. The torn
+/// edge is a bright rim that flings droplets off as it sweeps past, until the last of the bubble
+/// is gone in a spray. The art behind goes as it breaks.
 private struct BubblePop: ViewModifier {
     /// 0…1 through the whole pop.
     var t: CGFloat
     /// How far left of the middle the cover was (it moves over when lyrics show).
     var coverShift: CGFloat
 
+    static let swell = 0.12
+    /// How long the hole takes to cross the bubble.
+    static let tear = 0.16
+    /// How long a droplet flies.
+    static let dropLife = 0.26
+    static var length: Double { swell + tear + dropLife }
+    /// Where on the bubble it gives way (up and to the left, where the light catches it).
+    private static let tearAngle: CGFloat = -2.3
+
+    /// The droplets the rim throws off: where around the bubble, how big, how fast. Fixed, so every
+    /// frame draws the same ones.
+    private static let drops: [(angle: CGFloat, size: CGFloat, speed: CGFloat)] = (0..<44).map { i in
+        let f = CGFloat(i)
+        let jitter = sin(f * 12.9898) * 43758.5453
+        let r = jitter - floor(jitter)
+        return (angle: f / 44 * 2 * .pi + r * 0.12, size: 2.5 + 4.5 * r, speed: 0.55 + 0.7 * (1 - r))
+    }
+
     func body(content: Content) -> some View {
-        let time = t * TrayPops.length
-        let s = min(1, time / TrayPops.swell)
-        let b = max(0, min(1, (time - TrayPops.swell) / TrayPops.burst))
-        let bursting = time >= TrayPops.swell
+        let time = t * Self.length
+        let s = min(1, time / Self.swell)
+        let u = max(0, min(1, (time - Self.swell) / Self.tear)) // how far the hole has gone across
+        let breaking = time >= Self.swell
         let back = 1 + 2.2 * pow(s - 1, 3) + 1.2 * pow(s - 1, 2) // ease out, overshooting
         content
-            // The art leans in with the swell, then is gone in the first moments of the burst.
-            .scaleEffect(1 + 0.03 * back + 0.08 * b)
-            .blur(radius: 14 * b)
-            .opacity(bursting ? max(0, 1 - b * 3) : 1)
+            // The art leans in with the swell and is gone as the bubble breaks.
+            .scaleEffect(1 + 0.03 * back + 0.06 * u)
+            .blur(radius: 10 * u)
+            .opacity(breaking ? max(0, 1 - u * 1.6) : 1)
             .overlay {
                 GeometryReader { geo in
                     let side = min(560, max(380, (geo.size.width * 0.275).rounded()))
                     let c = CGPoint(x: geo.size.width / 2 + coverShift, y: geo.size.height * 0.47)
                     let full = side / 2 + 34
-                    if bursting {
-                        let shape = WaterShape(f: Self.burst(center: c, radius: full, progress: b * (2 - b)))
-                        Color.clear
-                            .glassEffect(.clear, in: shape)
-                            .overlay { shape.fill(.white.opacity(0.22 * (1 - b))) }
-                    } else {
+                    if !breaking {
                         let r = full * (0.55 + 0.45 * back)
                         let ring = Circle().path(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
                         Color.clear
@@ -947,17 +963,66 @@ private struct BubblePop: ViewModifier {
                                     .fill(.white.opacity(0.28 * s))
                                     .blur(radius: 4)
                             }
+                    } else {
+                        let rupture = CGPoint(x: c.x + full * cos(Self.tearAngle), y: c.y + full * sin(Self.tearAngle))
+                        // The hole grows fast and keeps going: a bubble tears faster as it goes.
+                        let hole = 2.15 * full * pow(u, 0.85)
+                        let remaining = BubbleRemains(center: c, radius: full, rupture: rupture, hole: hole)
+                        if u < 1 {
+                            Color.clear
+                                .glassEffect(.clear, in: remaining)
+                                .overlay {
+                                    remaining.fill(.white.opacity(0.08))
+                                    // The bubble's own edge, where it's still whole.
+                                    remaining.stroke(.white.opacity(0.3), lineWidth: 1.2)
+                                }
+                        }
+                        Canvas { ctx, _ in
+                            // The torn edge: water gathered into a bright rim as the hole opens.
+                            if u < 1 {
+                                let bubble = Path(ellipseIn: CGRect(x: c.x - full, y: c.y - full, width: 2 * full, height: 2 * full))
+                                let rim = Path(ellipseIn: CGRect(x: rupture.x - hole, y: rupture.y - hole, width: 2 * hole, height: 2 * hole))
+                                    .intersection(bubble)
+                                ctx.stroke(rim, with: .color(.white.opacity(0.85)), lineWidth: 3)
+                            }
+                            // Droplets leave each part of the bubble as the rim sweeps past it.
+                            for d in Self.drops {
+                                let along = abs(remainder(d.angle - Self.tearAngle, 2 * .pi))
+                                let distance = 2 * full * sin(along / 2)
+                                let release = Self.swell + Self.tear * pow(distance / (2.15 * full), 1 / 0.85)
+                                let age = time - release
+                                guard age >= 0, age < Self.dropLife else { continue }
+                                let k = age / Self.dropLife
+                                let at = CGPoint(x: c.x + full * cos(d.angle), y: c.y + full * sin(d.angle))
+                                // Outward, and away from where it tore, slowing as it goes.
+                                var dx = cos(d.angle) + 0.7 * (at.x - rupture.x) / max(1, distance)
+                                var dy = sin(d.angle) + 0.7 * (at.y - rupture.y) / max(1, distance)
+                                let len = max(0.001, hypot(dx, dy)); dx /= len; dy /= len
+                                let travel = full * 0.5 * d.speed * (1 - (1 - k) * (1 - k))
+                                let x = at.x + dx * travel
+                                let y = at.y + dy * travel + 40 * k * k // a little fall
+                                let r = d.size * (1 - 0.5 * k)
+                                ctx.opacity = 0.9 * (1 - k)
+                                ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r)), with: .color(.white))
+                            }
+                        }
                     }
                 }
+                .allowsHitTesting(false)
             }
     }
+}
 
-    private static func burst(center: CGPoint, radius: CGFloat, progress: CGFloat) -> WaterFrame {
-        var f = WaterFrame()
-        f.center = center
-        f.rx = radius
-        f.ry = radius
-        f.burst = progress
-        return f
+/// What's left of a bubble while it tears: the bubble, less the hole spreading from where it broke.
+private struct BubbleRemains: Shape {
+    var center: CGPoint
+    var radius: CGFloat
+    var rupture: CGPoint
+    var hole: CGFloat
+
+    func path(in _: CGRect) -> Path {
+        let bubble = Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: 2 * radius, height: 2 * radius))
+        let gone = Path(ellipseIn: CGRect(x: rupture.x - hole, y: rupture.y - hole, width: 2 * hole, height: 2 * hole))
+        return bubble.subtracting(gone)
     }
 }
