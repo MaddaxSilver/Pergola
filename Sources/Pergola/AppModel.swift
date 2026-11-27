@@ -68,6 +68,11 @@ final class NotchUI {
     var lockBig = false
     /// Goes up each time the lock screen is shown, so its media can play its entrance.
     var lockShown = 0
+    /// The lock screen's cover is flying between the small card and the big view: both real covers
+    /// hide until it lands.
+    var lockArtFlying = false
+    /// Where the small card's cover is (lock window coordinates), for the cover to fly to and from.
+    var lockThumb: CGRect = .zero
     /// Files are being dragged over the open notch.
     var dropTargeted = false
     /// Live horizontal offset while a swipe is in progress.

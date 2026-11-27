@@ -280,6 +280,9 @@ struct LockScreenView: View {
     private static var popLength: Double { BubblePop.length * slow }
     /// The media's entrance each time the lock screen is shown.
     @State private var entered = true
+    /// The cover flying between the small card and the big view (see `CoverFlight`).
+    @State private var flight: CoverFlight?
+    @State private var screenSize: CGSize = .zero
 
     var body: some View {
         let big = model.ui.lockBig && model.player.hasTrack
@@ -311,9 +314,20 @@ struct LockScreenView: View {
                     .transition(.opacity)
             }
         }
+        .overlay {
+            if let f = flight {
+                // Driven frame by frame, so it always flies the whole way.
+                TimelineView(.animation) { ctx in
+                    f.cover(at: ctx.date)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { screenSize = $0 }
         .environment(\.colorScheme, .dark)
         .animation(.spring(duration: 0.65, bounce: 0.16), value: model.ui.lockBig)
         .onChange(of: big) { was, now in
+            fly(toBig: now)
             guard was, !now else { return }
             let start = Date()
             let lyrics = LockBigArtView.lyricsShown(model, lyricsOn: showLyrics)
@@ -330,6 +344,30 @@ struct LockScreenView: View {
             DispatchQueue.main.async {
                 withAnimation(.spring(duration: 0.42, bounce: 0.28)) { entered = true }
             }
+        }
+    }
+
+    /// Sends the cover from the small card to the big view or back. Both real covers hide meanwhile.
+    private func fly(toBig: Bool) {
+        let size = screenSize
+        guard size.width > 0 else { return }
+        let side = min(560, max(380, (size.width * 0.275).rounded()))
+        let art = LockArt.frame(for: model.player.artwork, size: side, wholeCover: true)
+        let shift: CGFloat = LockBigArtView.lyricsShown(model, lyricsOn: showLyrics) ? -(80 + 640) / 2 : 0
+        let bigFrame = CGRect(x: size.width / 2 + shift - art.width / 2, y: size.height * 0.47 - art.height / 2,
+                              width: art.width, height: art.height)
+        // Where the card's cover is (or, before the card has ever been shown, where it will be).
+        let thumb = model.ui.lockThumb.width > 0 ? model.ui.lockThumb
+            : CGRect(x: size.width / 2 - 160, y: size.height * 0.7 - 70, width: 64, height: 64)
+        let f = CoverFlight(image: model.player.artwork, from: toBig ? thumb : bigFrame, to: toBig ? bigFrame : thumb,
+                            fromRadius: toBig ? 13 : 12, toRadius: toBig ? 12 : 13, start: Date(),
+                            length: CoverFlight.length * Self.slow)
+        flight = f
+        model.ui.lockArtFlying = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + f.length) {
+            guard flight?.start == f.start else { return }
+            flight = nil
+            model.ui.lockArtFlying = false
         }
     }
 
@@ -424,7 +462,7 @@ struct LockPlayerCard: View {
             HStack(spacing: 14) {
                 Button { model.ui.lockBig = true } label: {
                     LockArt(size: 64, radius: 13, glass: glassArt)
-                        .lockMatched("art", ns)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { model.ui.lockThumb = $0 }
                 }
                 .buttonStyle(PressStyle())
                 .help("Show big album art")
@@ -501,6 +539,7 @@ struct LockArt: View {
                         .offset(y: 14)
                 }
             }
+            .opacity(model.ui.lockArtFlying ? 0 : 1)
     }
 }
 
@@ -560,7 +599,6 @@ struct LockBigArtView: View {
         let art = LockArt.frame(for: player.artwork, size: side, wholeCover: true)
         return HStack(spacing: showLyrics ? 80 : 0) {
             LockArt(size: side, radius: 12, glass: glassArt, wholeCover: true, shadow: true)
-                .lockMatched("art", ns)
                 .scaleEffect(player.isPlaying ? 1 : 0.94)
                 .animation(.spring(duration: 0.55, bounce: 0.3), value: player.isPlaying)
                 .frame(width: max(art.width, 340), height: art.height)
@@ -594,7 +632,11 @@ struct LockBigArtView: View {
 
     private var sideControls: some View {
         VStack(spacing: 8) {
-            sideButton("arrow.down.right.and.arrow.up.left", active: false, help: "Smaller") { model.ui.lockBig = false }
+            sideButton("arrow.down.right.and.arrow.up.left", active: false, help: "Smaller") {
+                // Explicitly animated: a tap here doesn't carry the root's animation, and without it
+                // the big view vanished in one frame instead of the cover shrinking back into its card.
+                withAnimation(.spring(duration: 0.65, bounce: 0.16)) { model.ui.lockBig = false }
+            }
             sideButton("quote.bubble.fill", active: lyricsOn, help: "Lyrics") {
                 lyricsOn.toggle()
             }
@@ -1017,5 +1059,34 @@ private struct TearGlass: Shape {
         }
         for d in drops { path.addEllipse(in: d) }
         return path
+    }
+}
+
+/// The lock screen's cover flying between the small card and the big view: it moves and resizes
+/// together, settling with a little spring, its corners and shadow following along.
+private struct CoverFlight {
+    var image: NSImage?
+    var from: CGRect
+    var to: CGRect
+    var fromRadius: CGFloat
+    var toRadius: CGFloat
+    var start: Date
+    var length = CoverFlight.length
+    static let length = 0.5
+
+    @ViewBuilder func cover(at date: Date) -> some View {
+        let t = min(1, max(0, date.timeIntervalSince(start) / length))
+        // A spring that settles with a touch of overshoot.
+        let e = 1 - exp(-7 * t) * cos(7.5 * t)
+        let x = from.midX + (to.midX - from.midX) * e
+        let y = from.midY + (to.midY - from.midY) * e
+        let w = max(1, from.width + (to.width - from.width) * e)
+        let h = max(1, from.height + (to.height - from.height) * e)
+        let r = fromRadius + (toRadius - fromRadius) * e
+        ArtworkView(image: image, cornerRadius: r)
+            .frame(width: w, height: h)
+            .shadow(color: .black.opacity(0.35), radius: max(6, w * 0.06), y: max(3, w * 0.03))
+            .position(x: x, y: y)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
