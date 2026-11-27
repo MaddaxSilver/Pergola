@@ -104,7 +104,7 @@ final class LockScreenController {
         }
         // Keep-awake follows playback while locked.
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateKeepAwake() }
+            MainActor.assumeIsolated { self?.updateKeepAwake(); self?.prepareArt() }
         }
         let wnc = NSWorkspace.shared.notificationCenter
         wnc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -137,9 +137,27 @@ final class LockScreenController {
         if Prefs.d.bool(forKey: Prefs.lockSound) { LockSounds.play(lock: true) }
         guard Prefs.d.bool(forKey: Prefs.lockScreen) else { return }
         model.ui.lockBig = Prefs.d.bool(forKey: Prefs.lockFullArt) // "Full Art" opens straight into the big view
-        model.accessories.refreshBatteries()
         present(preview: false)
-        updateKeepAwake()
+        // Anything slower waits until the lock screen is already up.
+        DispatchQueue.main.async { [weak self] in
+            self?.model.accessories.refreshBatteries()
+            self?.updateKeepAwake()
+        }
+    }
+
+    private var preparedArt: ObjectIdentifier?
+
+    /// Makes the lock screen's versions of the current cover (the full-screen backdrop and the sharp
+    /// big and small covers) while the Mac is in use, so nothing has to be drawn at the moment of locking.
+    private func prepareArt() {
+        guard Prefs.d.bool(forKey: Prefs.lockScreen), let art = model.player.artwork,
+              preparedArt != ObjectIdentifier(art),
+              let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
+        preparedArt = ObjectIdentifier(art)
+        _ = LockBackdropCache.backdrop(for: art)
+        let side = min(560, max(380, (screen.frame.width * 0.275).rounded()))
+        _ = ArtResampler.image(art, pixels: side * screen.backingScaleFactor)
+        _ = ArtResampler.image(art, pixels: 64 * screen.backingScaleFactor)
     }
 
     private func didUnlock() {
@@ -173,7 +191,8 @@ final class LockScreenController {
         w.alphaValue = 0
         w.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.45
+            ctx.duration = 0.2
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             w.animator().alphaValue = 1
         }
     }
@@ -188,7 +207,11 @@ final class LockScreenController {
         w.canBecomeVisibleWithoutLogin = true
         w.isReleasedWhenClosed = false
         w.ignoresMouseEvents = false
-        w.contentView = NSHostingView(rootView: LockScreenView().environment(model))
+        // The window is always the whole screen. SwiftUI mustn't size it to its content: it shrank it
+        // to nothing, leaving nothing on the lock screen to tap.
+        let host = NSHostingView(rootView: LockScreenView().environment(model))
+        host.sizingOptions = []
+        w.contentView = host
         window = w
         return w
     }
@@ -252,10 +275,31 @@ struct LockScreenView: View {
     /// Shared by both layouts: the cover and the glass player travel between them instead of
     /// fading, so closing the big view drops the player back into its place above the login.
     @Namespace private var lockNS
+    /// The art backdrop of a big view that just closed, popping (see `BubblePop`).
+    @State private var popping: (image: NSImage?, start: Date)?
+    private static let popLength = 0.46
 
     var body: some View {
+        let big = model.ui.lockBig && model.player.hasTrack
         ZStack {
-            if model.ui.lockBig && model.player.hasTrack {
+            if let p = popping {
+                // Driven frame by frame for its half second, so it always plays out in full. It
+                // never takes clicks.
+                TimelineView(.animation) { ctx in
+                    let t = min(1, ctx.date.timeIntervalSince(p.start) / Self.popLength)
+                    LockArtBackdrop(image: p.image)
+                        .modifier(BubblePop(t: t * t * 0.4 + t * 0.6))
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
+            if big {
+                // Closing the big view pops the art behind it like a bubble: the popping copy above
+                // takes its place in the same frame.
+                LockArtBackdrop(image: model.player.artwork)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.3)), removal: .identity))
                 LockBigArtView(ns: lockNS)
                     .transition(.opacity)
             } else {
@@ -265,6 +309,14 @@ struct LockScreenView: View {
         }
         .environment(\.colorScheme, .dark)
         .animation(.spring(duration: 0.65, bounce: 0.16), value: model.ui.lockBig)
+        .onChange(of: big) { was, now in
+            guard was, !now else { return }
+            let start = Date()
+            popping = (model.player.artwork, start)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.popLength + 0.05) {
+                if popping?.start == start { popping = nil }
+            }
+        }
     }
 
     /// Just the player card, in the lower part of the screen above the login.
@@ -460,9 +512,6 @@ struct LockBigArtView: View {
             // The cover card scales with the screen: about a quarter of its width.
             let side = min(560, max(380, (geo.size.width * 0.275).rounded()))
             ZStack {
-                LockArtBackdrop(image: player.artwork)
-                    .ignoresSafeArea()
-
                 LockClock(tint: colorMatch ? player.accent : .white)
                     .fixedSize()
                     .position(x: geo.size.width / 2, y: geo.size.height * 0.155)
@@ -641,11 +690,15 @@ struct LockArtBackdrop: View {
         ZStack {
             Color.black
             if let image {
-                Image(nsImage: LockBackdropCache.backdrop(for: image))
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fill)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Filling, but never bigger than the space it's given: a square cover filling a wide
+                // screen would otherwise come out square and push the whole lock screen out of shape.
+                Color.clear
+                    .overlay {
+                        Image(nsImage: LockBackdropCache.backdrop(for: image))
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fill)
+                    }
                     .clipped()
                     .id(ObjectIdentifier(image))
                     .transition(.opacity.animation(.easeInOut(duration: 0.8)))
@@ -830,5 +883,42 @@ extension View {
     /// Shares this view's place with its twin in the other lock-screen layout, when there is one.
     @ViewBuilder func lockMatched(_ id: String, _ ns: Namespace.ID?) -> some View {
         if let ns { matchedGeometryEffect(id: id, in: ns) } else { self }
+    }
+}
+
+/// The big view's art backdrop leaving: for the first part it swells a touch (a bubble about to go),
+/// then it bursts. A ring flashes outward with droplets, as when a file pops out of the tray, while
+/// the art flies apart: growing, blurring and gone.
+private struct BubblePop: ViewModifier {
+    var t: CGFloat
+
+    func body(content: Content) -> some View {
+        let swell = min(1, t / 0.28)
+        let pop = max(0, (t - 0.28) / 0.72)
+        let swellEased = 1 - (1 - swell) * (1 - swell)
+        content
+            .scaleEffect(1 + 0.035 * swellEased + 0.16 * pop)
+            .brightness(0.06 * swellEased * (1 - pop))
+            .blur(radius: 28 * pop)
+            .opacity(1 - pop * pop * (3 - 2 * pop))
+            .overlay {
+                GeometryReader { geo in
+                    if pop > 0 {
+                        let r = min(geo.size.width, geo.size.height) * 0.32
+                        let c = CGPoint(x: geo.size.width / 2, y: geo.size.height * 0.47)
+                        WaterShape(f: Self.burst(center: c, radius: r, progress: pop * (2 - pop)))
+                            .fill(.white.opacity(0.32 * (1 - pop)))
+                    }
+                }
+            }
+    }
+
+    private static func burst(center: CGPoint, radius: CGFloat, progress: CGFloat) -> WaterFrame {
+        var f = WaterFrame()
+        f.center = center
+        f.rx = radius
+        f.ry = radius
+        f.burst = progress
+        return f
     }
 }
