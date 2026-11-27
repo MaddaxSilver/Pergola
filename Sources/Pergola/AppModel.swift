@@ -66,6 +66,8 @@ final class NotchUI {
     var panelFrame: CGRect = .zero
     /// The lock screen's enlarged album-art view.
     var lockBig = false
+    /// Goes up each time the lock screen is shown, so its media can play its entrance.
+    var lockShown = 0
     /// Files are being dragged over the open notch.
     var dropTargeted = false
     /// Live horizontal offset while a swipe is in progress.

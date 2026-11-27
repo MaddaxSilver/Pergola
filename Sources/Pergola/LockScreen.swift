@@ -188,13 +188,10 @@ final class LockScreenController {
         if !preview, !delegated {
             delegated = SkyLight.moveToLockScreen(w)
         }
-        w.alphaValue = 0
+        // Shown at once (no fade); the media springs in by itself, like a file landing in the tray.
+        w.alphaValue = 1
+        model.ui.lockShown += 1
         w.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.2
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            w.animator().alphaValue = 1
-        }
     }
 
     private func makeWindow() -> NSWindow {
@@ -275,9 +272,12 @@ struct LockScreenView: View {
     /// Shared by both layouts: the cover and the glass player travel between them instead of
     /// fading, so closing the big view drops the player back into its place above the login.
     @Namespace private var lockNS
-    /// The art backdrop of a big view that just closed, popping (see `BubblePop`).
-    @State private var popping: (image: NSImage?, start: Date)?
-    private static let popLength = 0.46
+    /// The art backdrop of a big view that just closed, popping (see `BubblePop`), and where its
+    /// cover was (the bubble forms around it).
+    @State private var popping: (image: NSImage?, start: Date, coverShift: CGFloat)?
+    private static var popLength: Double { TrayPops.length }
+    /// The media's entrance each time the lock screen is shown.
+    @State private var entered = true
 
     var body: some View {
         let big = model.ui.lockBig && model.player.hasTrack
@@ -288,7 +288,7 @@ struct LockScreenView: View {
                 TimelineView(.animation) { ctx in
                     let t = min(1, ctx.date.timeIntervalSince(p.start) / Self.popLength)
                     LockArtBackdrop(image: p.image)
-                        .modifier(BubblePop(t: t * t * 0.4 + t * 0.6))
+                        .modifier(BubblePop(t: t, coverShift: p.coverShift))
                 }
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
@@ -301,6 +301,8 @@ struct LockScreenView: View {
                     .allowsHitTesting(false)
                     .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.3)), removal: .identity))
                 LockBigArtView(ns: lockNS)
+                    .scaleEffect(entered ? 1 : 0.9)
+                    .opacity(entered ? 1 : 0)
                     .transition(.opacity)
             } else {
                 standard
@@ -312,9 +314,19 @@ struct LockScreenView: View {
         .onChange(of: big) { was, now in
             guard was, !now else { return }
             let start = Date()
-            popping = (model.player.artwork, start)
+            let lyrics = LockBigArtView.lyricsShown(model, lyricsOn: showLyrics)
+            popping = (model.player.artwork, start, lyrics ? -(80 + 640) / 2 : 0)
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.popLength + 0.05) {
                 if popping?.start == start { popping = nil }
+            }
+        }
+        .onChange(of: model.ui.lockShown) {
+            // Like a file landing in the tray: small and clear, then springing to full size.
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { entered = false }
+            DispatchQueue.main.async {
+                withAnimation(.spring(duration: 0.42, bounce: 0.28)) { entered = true }
             }
         }
     }
@@ -324,6 +336,8 @@ struct LockScreenView: View {
         GeometryReader { geo in
             if model.player.hasTrack {
                 LockPlayerCard(ns: lockNS)
+                    .scaleEffect(entered ? 1 : 0.6)
+                    .opacity(entered ? 1 : 0)
                     .position(x: geo.size.width / 2, y: geo.size.height * 0.7)
                     .transition(AnyTransition(.blurReplace).combined(with: .scale(scale: 0.95)))
             }
@@ -500,6 +514,11 @@ struct LockBigArtView: View {
     @AppStorage(Prefs.colorMatch) private var colorMatch = true
 
     private var player: NowPlaying { model.player }
+
+    /// Whether lyrics sit beside the cover (they're on and the song has some, or is fetching them).
+    @MainActor static func lyricsShown(_ model: AppModel, lyricsOn: Bool) -> Bool {
+        lyricsOn && (model.lyrics.hasSynced || model.lyrics.plain != nil || model.lyrics.loading)
+    }
 
     /// How the cover (and the lyrics button with it) moves when lyrics turn on or off. Going off, it
     /// waits a moment for the lyrics to clear first.
@@ -886,28 +905,48 @@ extension View {
     }
 }
 
-/// The big view's art backdrop leaving: for the first part it swells a touch (a bubble about to go),
-/// then it bursts. A ring flashes outward with droplets, as when a file pops out of the tray, while
-/// the art flies apart: growing, blurring and gone.
+/// The big view closing, the way a file pops out of the tray: a bubble of clear glass swells around
+/// the cover, then bursts into glass droplets, and the art behind goes with it. Same timings as the
+/// tray (`TrayPops`).
 private struct BubblePop: ViewModifier {
+    /// 0…1 through the whole pop.
     var t: CGFloat
+    /// How far left of the middle the cover was (it moves over when lyrics show).
+    var coverShift: CGFloat
 
     func body(content: Content) -> some View {
-        let swell = min(1, t / 0.28)
-        let pop = max(0, (t - 0.28) / 0.72)
-        let swellEased = 1 - (1 - swell) * (1 - swell)
+        let time = t * TrayPops.length
+        let s = min(1, time / TrayPops.swell)
+        let b = max(0, min(1, (time - TrayPops.swell) / TrayPops.burst))
+        let bursting = time >= TrayPops.swell
+        let back = 1 + 2.2 * pow(s - 1, 3) + 1.2 * pow(s - 1, 2) // ease out, overshooting
         content
-            .scaleEffect(1 + 0.035 * swellEased + 0.16 * pop)
-            .brightness(0.06 * swellEased * (1 - pop))
-            .blur(radius: 28 * pop)
-            .opacity(1 - pop * pop * (3 - 2 * pop))
+            // The art leans in with the swell, then is gone in the first moments of the burst.
+            .scaleEffect(1 + 0.03 * back + 0.08 * b)
+            .blur(radius: 14 * b)
+            .opacity(bursting ? max(0, 1 - b * 3) : 1)
             .overlay {
                 GeometryReader { geo in
-                    if pop > 0 {
-                        let r = min(geo.size.width, geo.size.height) * 0.32
-                        let c = CGPoint(x: geo.size.width / 2, y: geo.size.height * 0.47)
-                        WaterShape(f: Self.burst(center: c, radius: r, progress: pop * (2 - pop)))
-                            .fill(.white.opacity(0.32 * (1 - pop)))
+                    let side = min(560, max(380, (geo.size.width * 0.275).rounded()))
+                    let c = CGPoint(x: geo.size.width / 2 + coverShift, y: geo.size.height * 0.47)
+                    let full = side / 2 + 34
+                    if bursting {
+                        let shape = WaterShape(f: Self.burst(center: c, radius: full, progress: b * (2 - b)))
+                        Color.clear
+                            .glassEffect(.clear, in: shape)
+                            .overlay { shape.fill(.white.opacity(0.22 * (1 - b))) }
+                    } else {
+                        let r = full * (0.55 + 0.45 * back)
+                        let ring = Circle().path(in: CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+                        Color.clear
+                            .glassEffect(.clear, in: ring)
+                            .overlay {
+                                ring.stroke(.white.opacity(0.35 * s), lineWidth: 1.5)
+                                // A soft highlight, top left, like a soap bubble catching the light.
+                                Path(ellipseIn: CGRect(x: c.x - r * 0.62, y: c.y - r * 0.7, width: r * 0.5, height: r * 0.28))
+                                    .fill(.white.opacity(0.28 * s))
+                                    .blur(radius: 4)
+                            }
                     }
                 }
             }
