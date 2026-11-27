@@ -908,13 +908,14 @@ extension View {
 }
 
 /// The big view closing: its background art breaks like a soap bubble. It swells a touch and catches
-/// the light, then tears open where the cover was. The hole races out to the edges of the screen;
-/// its torn edge is a bright rim that throws droplets off as it goes, and the lock screen shows
+/// the light, then tears open in the middle of the screen. The hole races out to the edges; its torn
+/// edge is a rim of liquid glass that throws glass droplets off as it goes, and the lock screen shows
 /// through behind.
 private struct BubblePop: ViewModifier {
     /// 0…1 through the whole pop.
     var t: CGFloat
-    /// How far left of the middle the cover was (it moves over when lyrics show).
+    /// How far left of the middle the cover was (it moves over when lyrics show). Unused: it tears
+    /// from the middle of the screen.
     var coverShift: CGFloat
 
     static let swell = 0.1
@@ -926,11 +927,11 @@ private struct BubblePop: ViewModifier {
 
     /// The droplets the rim throws off: which way, when (as a share of the tear), how big, how fast.
     /// Fixed, so every frame draws the same ones.
-    private static let drops: [(angle: CGFloat, when: CGFloat, size: CGFloat, speed: CGFloat)] = (0..<140).map { i in
+    private static let drops: [(angle: CGFloat, when: CGFloat, size: CGFloat, speed: CGFloat)] = (0..<90).map { i in
         func noise(_ x: CGFloat) -> CGFloat { let v = sin(x) * 43758.5453; return v - floor(v) }
         let f = CGFloat(i)
         return (angle: noise(f * 12.99) * 2 * .pi, when: noise(f * 78.23) * 0.92,
-                size: 2 + 4.5 * noise(f * 4.71), speed: 0.5 + noise(f * 9.37))
+                size: 3.5 + 7 * noise(f * 4.71), speed: 0.5 + noise(f * 9.37))
     }
 
     func body(content: Content) -> some View {
@@ -943,7 +944,7 @@ private struct BubblePop: ViewModifier {
             .brightness(0.08 * s * (1 - u))
             .mask {
                 GeometryReader { geo in
-                    let (p, reach) = Self.tearGeometry(geo.size, coverShift)
+                    let (p, reach) = Self.tearGeometry(geo.size)
                     let hole = reach * pow(u, 0.8)
                     Path { path in
                         path.addRect(CGRect(origin: .zero, size: geo.size).insetBy(dx: -40, dy: -40))
@@ -954,42 +955,67 @@ private struct BubblePop: ViewModifier {
             }
             .overlay {
                 GeometryReader { geo in
-                    let (p, reach) = Self.tearGeometry(geo.size, coverShift)
-                    Canvas { ctx, size in
-                        // The torn edge: the art gathered into a bright rim as the hole opens.
-                        if u > 0, u < 1 {
-                            let hole = reach * pow(u, 0.8)
-                            let rim = Path(ellipseIn: CGRect(x: p.x - hole, y: p.y - hole, width: 2 * hole, height: 2 * hole))
-                            ctx.stroke(rim, with: .color(.white.opacity(0.75)), lineWidth: 3.5)
-                            ctx.stroke(rim, with: .color(.white.opacity(0.18)), lineWidth: 12)
-                        }
-                        // Droplets leave the rim as it passes and fly on outward, slowing and falling.
-                        for d in Self.drops {
-                            let release = Self.swell + Self.tear * Double(d.when)
-                            let age = time - release
-                            guard age >= 0, age < Self.dropLife else { continue }
-                            let k = age / Self.dropLife
-                            let from = reach * pow(d.when, 0.8)
-                            let start = CGPoint(x: p.x + from * cos(d.angle), y: p.y + from * sin(d.angle))
-                            guard start.x > -20, start.y > -20, start.x < size.width + 20, start.y < size.height + 20 else { continue }
-                            let travel = 140 * d.speed * (1 - (1 - k) * (1 - k))
-                            let x = start.x + cos(d.angle) * travel
-                            let y = start.y + sin(d.angle) * travel + 60 * k * k
-                            let r = d.size * (1 - 0.5 * k)
-                            ctx.opacity = 0.9 * (1 - k)
-                            ctx.fill(Path(ellipseIn: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r)), with: .color(.white))
-                        }
+                    let (p, reach) = Self.tearGeometry(geo.size)
+                    let glass = TearGlass(center: p, hole: u > 0 && u < 1 ? reach * pow(u, 0.8) : 0,
+                                          rim: 18 - 6 * u, drops: Self.droplets(time: time, from: p, reach: reach, in: geo.size))
+                    if !glass.isEmpty {
+                        // One piece of liquid glass for the rim and every droplet, so it stays light.
+                        Color.clear
+                            .glassEffect(.clear, in: glass)
+                            .overlay {
+                                glass.fill(.white.opacity(0.1))
+                                glass.stroke(.white.opacity(0.45), lineWidth: 1)
+                            }
                     }
                 }
                 .allowsHitTesting(false)
             }
     }
 
-    /// Where it tears (where the cover was) and how far the hole must grow to clear the screen.
-    private static func tearGeometry(_ size: CGSize, _ shift: CGFloat) -> (CGPoint, CGFloat) {
-        let p = CGPoint(x: size.width / 2 + shift, y: size.height * 0.47)
-        let reach = [CGPoint.zero, CGPoint(x: size.width, y: 0), CGPoint(x: 0, y: size.height),
-                     CGPoint(x: size.width, y: size.height)].map { hypot($0.x - p.x, $0.y - p.y) }.max()! + 30
-        return (p, reach)
+    /// The droplets in flight at `time`: each leaves the rim as it passes and flies on outward,
+    /// slowing and falling, shrinking as it goes.
+    private static func droplets(time: Double, from p: CGPoint, reach: CGFloat, in size: CGSize) -> [CGRect] {
+        drops.compactMap { d in
+            let release = swell + tear * Double(d.when)
+            let age = time - release
+            guard age >= 0, age < dropLife else { return nil }
+            let k = age / dropLife
+            let from = reach * pow(d.when, 0.8)
+            let start = CGPoint(x: p.x + from * cos(d.angle), y: p.y + from * sin(d.angle))
+            guard start.x > -20, start.y > -20, start.x < size.width + 20, start.y < size.height + 20 else { return nil }
+            let travel = 150 * d.speed * (1 - (1 - k) * (1 - k))
+            let x = start.x + cos(d.angle) * travel
+            let y = start.y + sin(d.angle) * travel + 60 * k * k
+            let r = d.size * (1 - 0.6 * k)
+            return CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r)
+        }
+    }
+
+    /// Where it tears (the middle of the screen) and how far the hole must grow to clear the screen.
+    private static func tearGeometry(_ size: CGSize) -> (CGPoint, CGFloat) {
+        let p = CGPoint(x: size.width / 2, y: size.height / 2)
+        return (p, hypot(size.width, size.height) / 2 + 30)
+    }
+}
+
+/// The liquid glass of a tearing bubble: the rim around the hole, and the droplets it has thrown off.
+private struct TearGlass: Shape {
+    var center: CGPoint
+    var hole: CGFloat
+    var rim: CGFloat
+    var drops: [CGRect]
+
+    var isEmpty: Bool { hole <= 0 && drops.isEmpty }
+
+    func path(in _: CGRect) -> Path {
+        var path = Path()
+        if hole > 0 {
+            let outer = hole + rim / 2, inner = max(0, hole - rim / 2)
+            let ring = Path(ellipseIn: CGRect(x: center.x - outer, y: center.y - outer, width: 2 * outer, height: 2 * outer))
+                .subtracting(Path(ellipseIn: CGRect(x: center.x - inner, y: center.y - inner, width: 2 * inner, height: 2 * inner)))
+            path.addPath(ring)
+        }
+        for d in drops { path.addEllipse(in: d) }
+        return path
     }
 }
