@@ -56,13 +56,13 @@ final class FrameMeter: NSObject {
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(3))
             for _ in 0..<cycles {
-                meter.mark("open");    withAnimation(.spring(duration: 0.65, bounce: 0.16)) { model.ui.lockBig = true }
+                meter.mark("open");    withAnimation(LockMotion.layouts) { model.ui.lockBig = true }
                 try? await Task.sleep(for: .seconds(1.2))
                 meter.mark("lyrics");  Prefs.d.set(!Prefs.d.bool(forKey: Prefs.lockLyrics), forKey: Prefs.lockLyrics)
                 try? await Task.sleep(for: .seconds(1.2))
                 meter.mark("lyrics");  Prefs.d.set(!Prefs.d.bool(forKey: Prefs.lockLyrics), forKey: Prefs.lockLyrics)
                 try? await Task.sleep(for: .seconds(1.2))
-                meter.mark("close");   withAnimation(.spring(duration: 0.65, bounce: 0.16)) { model.ui.lockBig = false }
+                meter.mark("close");   withAnimation(LockMotion.layouts) { model.ui.lockBig = false }
                 try? await Task.sleep(for: .seconds(1.2))
             }
             meter.mark("idle")

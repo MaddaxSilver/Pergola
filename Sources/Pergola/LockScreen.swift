@@ -331,7 +331,7 @@ struct LockScreenView: View {
         }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { screenSize = $0 }
         .environment(\.colorScheme, .dark)
-        .animation(.spring(duration: 0.65, bounce: 0.16), value: model.ui.lockBig)
+        .animation(LockMotion.layouts, value: model.ui.lockBig)
         .onChange(of: big) { was, now in
             fly(toBig: now)
             guard was, !now else { return }
@@ -646,7 +646,7 @@ struct LockBigArtView: View {
             sideButton("arrow.down.right.and.arrow.up.left", active: false, help: "Smaller") {
                 // Explicitly animated: a tap here doesn't carry the root's animation, and without it
                 // the big view vanished in one frame instead of the cover shrinking back into its card.
-                withAnimation(.spring(duration: 0.65, bounce: 0.16)) { model.ui.lockBig = false }
+                withAnimation(LockMotion.layouts) { model.ui.lockBig = false }
             }
             sideButton("quote.bubble.fill", active: lyricsOn, help: "Lyrics") {
                 lyricsOn.toggle()
@@ -1089,8 +1089,8 @@ private struct CoverFlight {
     var length = CoverFlight.length
     /// The same spring, and so the same timing, as the rest of the lock screen moving between its two
     /// layouts: the cover and the card it lands in arrive together.
-    static let length = 0.65
-    private static let spring = Spring(duration: 0.65, bounce: 0.16)
+    static var length: Double { LockMotion.duration }
+    private static var spring: Spring { LockMotion.spring }
     /// From this far through, the flying cover fades out as the real one fades in under it.
     static let handOff = 0.8
 
@@ -1121,4 +1121,12 @@ private struct CoverFlight {
         .position(x: x, y: y)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
+}
+
+/// The lock screen moving between its small card and the big view: one spring for everything in it
+/// (the layouts, the glass player and the flying cover), so they all arrive together.
+enum LockMotion {
+    static let duration = 0.55
+    static let spring = Spring(duration: duration, bounce: 0.16)
+    static var layouts: Animation { .spring(duration: duration, bounce: 0.16) }
 }
