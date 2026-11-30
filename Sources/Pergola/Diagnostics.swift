@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import QuartzCore
 
 /// Frame-pacing self-test, off unless launched with `PERGOLA_STRESS=<cycles>`.
@@ -41,6 +42,31 @@ final class FrameMeter: NSObject {
             }
             mark("idle")
             report()
+            exit(0)
+        }
+    }
+
+    /// The lock screen's version (`PERGOLA_LOCK_STRESS=<cycles>` with the preview): opens the big
+    /// view, turns lyrics off and on, and closes it again, timing every frame.
+    static func runLock(cycles: Int, model: AppModel, view: NSView) {
+        let meter = FrameMeter()
+        shared = meter
+        meter.link = view.displayLink(target: meter, selector: #selector(frame(_:)))
+        meter.link?.add(to: .main, forMode: .common)
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(3))
+            for _ in 0..<cycles {
+                meter.mark("open");    withAnimation(.spring(duration: 0.65, bounce: 0.16)) { model.ui.lockBig = true }
+                try? await Task.sleep(for: .seconds(1.2))
+                meter.mark("lyrics");  Prefs.d.set(!Prefs.d.bool(forKey: Prefs.lockLyrics), forKey: Prefs.lockLyrics)
+                try? await Task.sleep(for: .seconds(1.2))
+                meter.mark("lyrics");  Prefs.d.set(!Prefs.d.bool(forKey: Prefs.lockLyrics), forKey: Prefs.lockLyrics)
+                try? await Task.sleep(for: .seconds(1.2))
+                meter.mark("close");   withAnimation(.spring(duration: 0.65, bounce: 0.16)) { model.ui.lockBig = false }
+                try? await Task.sleep(for: .seconds(1.2))
+            }
+            meter.mark("idle")
+            meter.report()
             exit(0)
         }
     }

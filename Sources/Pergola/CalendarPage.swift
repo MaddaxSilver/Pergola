@@ -35,14 +35,27 @@ final class Agenda {
         return events.filter { $0.start < end && $0.end > start }
     }
 
+    @ObservationIgnored private var lastSettings = Agenda.settings()
+    private static func settings() -> [String] {
+        [String(Prefs.d.integer(forKey: Prefs.calendarDays))] + (Prefs.d.stringArray(forKey: Prefs.calendarHidden) ?? [])
+    }
+
     func start() {
         guard !started else { return }
         started = true
         NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: store, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.reload() }
         }
+        // Only its own settings matter. Reloading on every change (a lyrics toggle, a volume tick)
+        // read the whole calendar again mid-animation.
         NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reload() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let settings = Self.settings()
+                guard settings != self.lastSettings else { return }
+                self.lastSettings = settings
+                self.reload()
+            }
         }
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.reload() }

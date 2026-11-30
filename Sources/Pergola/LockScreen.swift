@@ -127,6 +127,10 @@ final class LockScreenController {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
                 self.model.ui.lockBig = ProcessInfo.processInfo.environment["PERGOLA_LOCK_PREVIEW"] != "card"
                 self.present(preview: true)
+                // Debug: PERGOLA_LOCK_STRESS=<cycles> times every frame of the lock screen's animations.
+                if let raw = ProcessInfo.processInfo.environment["PERGOLA_LOCK_STRESS"], let view = self.window?.contentView {
+                    FrameMeter.runLock(cycles: max(1, Int(raw) ?? 4), model: self.model, view: view)
+                }
             }
         }
     }
@@ -359,7 +363,8 @@ struct LockScreenView: View {
         // Where the card's cover is (or, before the card has ever been shown, where it will be).
         let thumb = model.ui.lockThumb.width > 0 ? model.ui.lockThumb
             : CGRect(x: size.width / 2 - 160, y: size.height * 0.7 - 70, width: 64, height: 64)
-        let f = CoverFlight(image: model.player.artwork, from: toBig ? thumb : bigFrame, to: toBig ? bigFrame : thumb,
+        let sharp = model.player.artwork.map { ArtResampler.image($0, pixels: max(art.width, art.height) * 2) }
+        let f = CoverFlight(image: sharp, from: toBig ? thumb : bigFrame, to: toBig ? bigFrame : thumb,
                             fromRadius: toBig ? 13 : 12, toRadius: toBig ? 12 : 13, start: Date(),
                             length: CoverFlight.length * Self.slow)
         flight = f
@@ -969,7 +974,8 @@ private struct BubblePop: ViewModifier {
 
     /// The droplets the rim throws off: which way, when (as a share of the tear), how big, how fast.
     /// Fixed, so every frame draws the same ones.
-    private static let drops: [(angle: CGFloat, when: CGFloat, size: CGFloat, speed: CGFloat)] = (0..<90).map { i in
+    private static let dropCount = 24
+    private static let drops: [(angle: CGFloat, when: CGFloat, size: CGFloat, speed: CGFloat)] = (0..<Self.dropCount).map { i in
         func noise(_ x: CGFloat) -> CGFloat { let v = sin(x) * 43758.5453; return v - floor(v) }
         let f = CGFloat(i)
         return (angle: noise(f * 12.99) * 2 * .pi, when: noise(f * 78.23) * 0.92,
@@ -996,41 +1002,57 @@ private struct BubblePop: ViewModifier {
                 }
             }
             .overlay {
+                // The liquid glass is made once at a fixed size and from then on only moved and scaled.
+                // Reshaping glass every frame (the rim growing, droplets coming and going) is what made
+                // closing stutter; a transform costs next to nothing.
                 GeometryReader { geo in
                     let (p, reach) = Self.tearGeometry(geo.size)
-                    let glass = TearGlass(center: p, hole: u > 0 && u < 1 ? reach * pow(u, 0.8) : 0,
-                                          rim: 18 - 6 * u, drops: Self.droplets(time: time, from: p, reach: reach, in: geo.size))
-                    if !glass.isEmpty {
-                        // One piece of liquid glass for the rim and every droplet, so it stays light.
+                    let hole = reach * pow(u, 0.8)
+                    ZStack(alignment: .topLeading) {
+                        // The torn rim: a ring built at full size, shrunk to the hole. Its edge thickens
+                        // as it opens, like a bubble's rim gathering the film.
                         Color.clear
-                            .glassEffect(.clear, in: glass)
-                            .overlay {
-                                glass.fill(.white.opacity(0.1))
-                                glass.stroke(.white.opacity(0.45), lineWidth: 1)
-                            }
+                            .frame(width: 2 * reach, height: 2 * reach)
+                            .glassEffect(.clear, in: GlassRing(width: Self.rimWidth))
+                            .overlay { GlassRing(width: Self.rimWidth).stroke(.white.opacity(0.45), lineWidth: 1.5) }
+                            .scaleEffect(max(0.001, hole / reach))
+                            .opacity(u > 0 && u < 1 ? 1 : 0)
+                            .position(p)
+                        // The droplets: always there, each a little glass bead, only shown while in flight.
+                        ForEach(0..<Self.dropCount, id: \.self) { i in
+                            let d = Self.droplet(i, time: time, from: p, reach: reach, in: geo.size)
+                            let size = 2 * Self.drops[i].size
+                            Color.clear
+                                .frame(width: size, height: size)
+                                .glassEffect(.clear, in: Circle())
+                                .overlay { Circle().stroke(.white.opacity(0.5), lineWidth: 1) }
+                                .scaleEffect(d.scale)
+                                .opacity(d.visible ? 1 : 0)
+                                .position(d.center)
+                        }
                     }
                 }
                 .allowsHitTesting(false)
             }
     }
 
-    /// The droplets in flight at `time`: each leaves the rim as it passes and flies on outward,
-    /// slowing and falling, shrinking as it goes.
-    private static func droplets(time: Double, from p: CGPoint, reach: CGFloat, in size: CGSize) -> [CGRect] {
-        drops.compactMap { d in
-            let release = swell + tear * Double(d.when)
-            let age = time - release
-            guard age >= 0, age < dropLife else { return nil }
-            let k = age / dropLife
-            let from = reach * pow(d.when, 0.8)
-            let start = CGPoint(x: p.x + from * cos(d.angle), y: p.y + from * sin(d.angle))
-            guard start.x > -20, start.y > -20, start.x < size.width + 20, start.y < size.height + 20 else { return nil }
-            let travel = 150 * d.speed * (1 - (1 - k) * (1 - k))
-            let x = start.x + cos(d.angle) * travel
-            let y = start.y + sin(d.angle) * travel + 60 * k * k
-            let r = d.size * (1 - 0.6 * k)
-            return CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r)
-        }
+    /// How thick the rim's glass is when the hole has reached the far corners.
+    private static let rimWidth: CGFloat = 40
+
+    /// Where droplet `i` is at `time`: it leaves the rim as it passes and flies on outward, slowing,
+    /// falling and shrinking as it goes.
+    private static func droplet(_ i: Int, time: Double, from p: CGPoint, reach: CGFloat, in size: CGSize)
+        -> (center: CGPoint, scale: CGFloat, visible: Bool) {
+        let d = drops[i]
+        let release = swell + tear * Double(d.when)
+        let age = time - release
+        let k = max(0, min(1, age / dropLife))
+        let from = reach * pow(d.when, 0.8)
+        let start = CGPoint(x: p.x + from * cos(d.angle), y: p.y + from * sin(d.angle))
+        let onScreen = start.x > -20 && start.y > -20 && start.x < size.width + 20 && start.y < size.height + 20
+        let travel = 150 * d.speed * (1 - (1 - k) * (1 - k))
+        let at = CGPoint(x: start.x + cos(d.angle) * travel, y: start.y + sin(d.angle) * travel + 60 * k * k)
+        return (at, 1 - 0.6 * k, onScreen && age >= 0 && age < dropLife)
     }
 
     /// Where it tears (the middle of the screen) and how far the hole must grow to clear the screen.
@@ -1040,25 +1062,11 @@ private struct BubblePop: ViewModifier {
     }
 }
 
-/// The liquid glass of a tearing bubble: the rim around the hole, and the droplets it has thrown off.
-private struct TearGlass: Shape {
-    var center: CGPoint
-    var hole: CGFloat
-    var rim: CGFloat
-    var drops: [CGRect]
-
-    var isEmpty: Bool { hole <= 0 && drops.isEmpty }
-
-    func path(in _: CGRect) -> Path {
-        var path = Path()
-        if hole > 0 {
-            let outer = hole + rim / 2, inner = max(0, hole - rim / 2)
-            let ring = Path(ellipseIn: CGRect(x: center.x - outer, y: center.y - outer, width: 2 * outer, height: 2 * outer))
-                .subtracting(Path(ellipseIn: CGRect(x: center.x - inner, y: center.y - inner, width: 2 * inner, height: 2 * inner)))
-            path.addPath(ring)
-        }
-        for d in drops { path.addEllipse(in: d) }
-        return path
+/// A ring the full size of its frame, `width` thick: the glass of a tearing bubble's rim.
+private struct GlassRing: Shape {
+    var width: CGFloat
+    func path(in rect: CGRect) -> Path {
+        Path(ellipseIn: rect.insetBy(dx: width / 2, dy: width / 2)).strokedPath(StrokeStyle(lineWidth: width))
     }
 }
 
@@ -1083,10 +1091,19 @@ private struct CoverFlight {
         let w = max(1, from.width + (to.width - from.width) * e)
         let h = max(1, from.height + (to.height - from.height) * e)
         let r = fromRadius + (toRadius - fromRadius) * e
-        ArtworkView(image: image, cornerRadius: r)
-            .frame(width: w, height: h)
-            .shadow(color: .black.opacity(0.35), radius: max(6, w * 0.06), y: max(3, w * 0.03))
-            .position(x: x, y: y)
+        // One picture, already at the size it ends up biggest, just scaled: nothing is redrawn as it
+        // flies (resampling it at each size along the way is what made closing stutter).
+        Group {
+            if let image {
+                Image(nsImage: image).resizable().interpolation(.medium).aspectRatio(contentMode: .fill)
+            } else {
+                Color.gray.opacity(0.4)
+            }
+        }
+        .frame(width: w, height: h)
+        .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
+        .shadow(color: .black.opacity(0.3), radius: 14, y: 6)
+        .position(x: x, y: y)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
