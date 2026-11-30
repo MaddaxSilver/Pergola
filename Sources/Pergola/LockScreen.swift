@@ -322,9 +322,10 @@ struct LockScreenView: View {
             if let f = flight {
                 // Driven frame by frame, so it always flies the whole way.
                 TimelineView(.animation) { ctx in
-                    // Going back to the card, it heads for wherever the card's thumbnail is right now,
-                    // since the card is still dropping into place too.
-                    f.cover(at: ctx.date, liveTo: f.toBig || model.ui.lockThumb.width <= 0 ? nil : model.ui.lockThumb)
+                    // It aims for where the card's thumbnail comes to rest. (Following it live made it
+                    // step: the card's position is rounded to whole pixels as it moves. The card glides
+                    // there on the same spring, so they still land together.)
+                    f.cover(at: ctx.date, liveTo: nil)
                 }
                 .allowsHitTesting(false)
             }
@@ -1121,8 +1122,12 @@ private struct CoverFlight {
         // to the real one doesn't show.
         let landing = max(0, min(1, (t - 0.45) / 0.35))
         let rim = Prefs.d.bool(forKey: Prefs.lockGlassArt)
-        // One picture, already at the size it ends up biggest, just scaled: nothing is redrawn as it
-        // flies (resampling it at each size along the way is what made closing stutter).
+        // Laid out once at a fixed size and only scaled and moved by transforms. Layout sizes and
+        // positions are rounded to whole pixels, so in the slow last moments it sat still and then
+        // jumped a pixel at a time, like snapping to a grid; transforms move by fractions of a pixel.
+        let base = CGSize(width: max(from.width, to.width), height: max(from.height, to.height))
+        let sx = w / base.width, sy = h / base.height
+        let k = base.width / w // undoes the scale for things that should keep their own size
         return Group {
             if let image {
                 Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
@@ -1130,20 +1135,21 @@ private struct CoverFlight {
                 Color.gray.opacity(0.4)
             }
         }
-        .frame(width: w, height: h)
-        .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
+        .frame(width: base.width, height: base.height)
+        .clipShape(RoundedRectangle(cornerRadius: r * k, style: .continuous))
         .overlay {
             if rim {
-                RoundedRectangle(cornerRadius: r, style: .continuous)
+                RoundedRectangle(cornerRadius: r * k, style: .continuous)
                     .strokeBorder(LinearGradient(colors: [.white.opacity(0.55), .white.opacity(0.05), .white.opacity(0.25)],
-                                                 startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.2)
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.2 * k)
                     .opacity(landing)
             }
         }
         // The shadow shrinks with it, down to the small card's soft one.
-        .shadow(color: .black.opacity(0.3), radius: 4 + 10 * min(1, w / 300), y: 2 + 4 * min(1, w / 300))
+        .shadow(color: .black.opacity(0.3), radius: (4 + 10 * min(1, w / 300)) * k, y: (2 + 4 * min(1, w / 300)) * k)
+        .scaleEffect(x: sx, y: sy, anchor: .center)
         .opacity(fade)
-        .position(x: x, y: y)
+        .offset(x: x - base.width / 2, y: y - base.height / 2)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
