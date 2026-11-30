@@ -302,6 +302,9 @@ struct LockScreenView: View {
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
             }
+            // The bubble's glass: always here, parked until a pop plays (see `BubbleGlass`).
+            BubbleGlass(start: popping?.start, slow: Self.slow)
+                .ignoresSafeArea()
             if big {
                 // Closing the big view pops the art behind it like a bubble: the popping copy above
                 // takes its place in the same frame.
@@ -360,25 +363,31 @@ struct LockScreenView: View {
         let side = min(560, max(380, (size.width * 0.275).rounded()))
         let art = LockArt.frame(for: model.player.artwork, size: side, wholeCover: true)
         let shift: CGFloat = LockBigArtView.lyricsShown(model, lyricsOn: showLyrics) ? -(80 + 640) / 2 : 0
-        let bigFrame = CGRect(x: size.width / 2 + shift - art.width / 2, y: size.height * 0.47 - art.height / 2,
-                              width: art.width, height: art.height)
+        // The big cover sits a little smaller while paused (it eases back when music plays), so the
+        // flight starts and ends at its real size, not the full one; otherwise they didn't line up.
+        let playing: CGFloat = model.player.isPlaying ? 1 : 0.94
+        let bigFrame = CGRect(x: size.width / 2 + shift - art.width * playing / 2, y: size.height * 0.47 - art.height * playing / 2,
+                              width: art.width * playing, height: art.height * playing)
         // Where the card's cover is (or, before the card has ever been shown, where it will be).
         let thumb = model.ui.lockThumb.width > 0 ? model.ui.lockThumb
             : CGRect(x: size.width / 2 - 160, y: size.height * 0.7 - 70, width: 64, height: 64)
         let sharp = model.player.artwork.map { ArtResampler.image($0, pixels: max(art.width, art.height) * 2) }
         let f = CoverFlight(image: sharp, from: toBig ? thumb : bigFrame, to: toBig ? bigFrame : thumb, toBig: toBig,
                             fromRadius: toBig ? 13 : 12, toRadius: toBig ? 12 : 13, start: Date(),
-                            length: CoverFlight.length * Self.slow)
+                            length: CoverFlight.length * Self.slow,
+                            glow: model.player.artwork == nil ? .black : model.player.accent, bigScale: playing)
         flight = f
         model.ui.lockArtFlying = true
-        // The real cover fades in under the flying one as it lands, rather than swapping in a frame.
+        // Once it has landed exactly on the real cover, and looks exactly like it, the two swap in a
+        // single frame: the real one appears as the flying one goes, so nothing can flicker.
         DispatchQueue.main.asyncAfter(deadline: .now() + f.length * CoverFlight.handOff) {
             guard flight?.start == f.start else { return }
-            withAnimation(.easeInOut(duration: f.length * (1 - CoverFlight.handOff))) { model.ui.lockArtFlying = false }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + f.length) {
-            guard flight?.start == f.start else { return }
-            flight = nil
+            var swap = Transaction()
+            swap.disablesAnimations = true
+            withTransaction(swap) {
+                flight = nil
+                model.ui.lockArtFlying = false
+            }
         }
     }
 
@@ -980,8 +989,8 @@ private struct BubblePop: ViewModifier {
 
     /// The droplets the rim throws off: which way, when (as a share of the tear), how big, how fast.
     /// Fixed, so every frame draws the same ones.
-    private static let dropCount = 24
-    private static let drops: [(angle: CGFloat, when: CGFloat, size: CGFloat, speed: CGFloat)] = (0..<Self.dropCount).map { i in
+    static let dropCount = 24
+    static let drops: [(angle: CGFloat, when: CGFloat, size: CGFloat, speed: CGFloat)] = (0..<Self.dropCount).map { i in
         func noise(_ x: CGFloat) -> CGFloat { let v = sin(x) * 43758.5453; return v - floor(v) }
         let f = CGFloat(i)
         return (angle: noise(f * 12.99) * 2 * .pi, when: noise(f * 78.23) * 0.92,
@@ -1007,47 +1016,14 @@ private struct BubblePop: ViewModifier {
                     .fill(style: FillStyle(eoFill: true))
                 }
             }
-            .overlay {
-                // The liquid glass is made once at a fixed size and from then on only moved and scaled.
-                // Reshaping glass every frame (the rim growing, droplets coming and going) is what made
-                // closing stutter; a transform costs next to nothing.
-                GeometryReader { geo in
-                    let (p, reach) = Self.tearGeometry(geo.size)
-                    let hole = reach * pow(u, 0.8)
-                    ZStack(alignment: .topLeading) {
-                        // The torn rim: a ring built at full size, shrunk to the hole. Its edge thickens
-                        // as it opens, like a bubble's rim gathering the film.
-                        Color.clear
-                            .frame(width: 2 * reach, height: 2 * reach)
-                            .glassEffect(.clear, in: GlassRing(width: Self.rimWidth))
-                            .overlay { GlassRing(width: Self.rimWidth).stroke(.white.opacity(0.45), lineWidth: 1.5) }
-                            .scaleEffect(max(0.001, hole / reach))
-                            .opacity(u > 0 && u < 1 ? 1 : 0)
-                            .position(p)
-                        // The droplets: always there, each a little glass bead, only shown while in flight.
-                        ForEach(0..<Self.dropCount, id: \.self) { i in
-                            let d = Self.droplet(i, time: time, from: p, reach: reach, in: geo.size)
-                            let size = 2 * Self.drops[i].size
-                            Color.clear
-                                .frame(width: size, height: size)
-                                .glassEffect(.clear, in: Circle())
-                                .overlay { Circle().stroke(.white.opacity(0.5), lineWidth: 1) }
-                                .scaleEffect(d.scale)
-                                .opacity(d.visible ? 1 : 0)
-                                .position(d.center)
-                        }
-                    }
-                }
-                .allowsHitTesting(false)
-            }
     }
 
     /// How thick the rim's glass is when the hole has reached the far corners.
-    private static let rimWidth: CGFloat = 40
+    static let rimWidth: CGFloat = 40
 
     /// Where droplet `i` is at `time`: it leaves the rim as it passes and flies on outward, slowing,
     /// falling and shrinking as it goes.
-    private static func droplet(_ i: Int, time: Double, from p: CGPoint, reach: CGFloat, in size: CGSize)
+    static func droplet(_ i: Int, time: Double, from p: CGPoint, reach: CGFloat, in size: CGSize)
         -> (center: CGPoint, scale: CGFloat, visible: Bool) {
         let d = drops[i]
         let release = swell + tear * Double(d.when)
@@ -1062,19 +1038,83 @@ private struct BubblePop: ViewModifier {
     }
 
     /// Where it tears (the middle of the screen) and how far the hole must grow to clear the screen.
-    private static func tearGeometry(_ size: CGSize) -> (CGPoint, CGFloat) {
+    static func tearGeometry(_ size: CGSize) -> (CGPoint, CGFloat) {
         let p = CGPoint(x: size.width / 2, y: size.height / 2)
         return (p, hypot(size.width, size.height) / 2 + 30)
     }
 }
 
-/// A ring the full size of its frame, `width` thick: the glass of a tearing bubble's rim.
-private struct GlassRing: Shape {
-    var width: CGFloat
-    func path(in rect: CGRect) -> Path {
-        Path(ellipseIn: rect.insetBy(dx: width / 2, dy: width / 2)).strokedPath(StrokeStyle(lineWidth: width))
+/// The liquid glass of the bubble breaking: the torn rim and the droplets it throws off.
+///
+/// It's always part of the lock screen, parked out of sight (shrunk to nothing and all but
+/// transparent) until a pop needs it. Creating the ~25 pieces of glass when the bubble started to
+/// tear froze everything for about 150 ms, so the cover and the art jumped ahead afterwards; now
+/// the pop only reveals and moves glass that already exists.
+private struct BubbleGlass: View {
+    /// When the current pop started, or nil when none is playing.
+    var start: Date?
+    /// Slow motion, for checking (`PERGOLA_LOCK_SLOW`).
+    var slow: Double
+
+    var body: some View {
+        GeometryReader { geo in
+            TimelineView(.animation(minimumInterval: nil, paused: start == nil)) { ctx in
+                let time = start.map { ctx.date.timeIntervalSince($0) / slow }
+                pieces(time: time.flatMap { $0 <= BubblePop.length ? $0 : nil }, size: geo.size)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    /// The parked look: present but hidden (it costs nothing hidden; near-invisible glass was still drawn).
+    private static let parked = 0.0
+    /// The rim's glass segments, and the size each is built at (then only scaled and turned).
+    private static let segments = 40
+    private static let segment = CGSize(width: 120, height: 30)
+
+    private func pieces(time: Double?, size: CGSize) -> some View {
+        let (p, reach) = BubblePop.tearGeometry(size)
+        let u = time.map { max(0, min(1, ($0 - BubblePop.swell) / BubblePop.tear)) } ?? 0
+        let hole = reach * pow(u, 0.8)
+        let tearing = time != nil && u > 0 && u < 1
+        return ZStack(alignment: .topLeading) {
+            // The torn rim: a ring of small glass segments riding outward on the edge of the hole, thicker
+            // as it opens, like a bubble's rim gathering the film. (One glass ring the size of the whole
+            // tear, ~2100 pt square, froze the screen for ~150 ms each time it appeared.)
+            let thickness = max(6, BubblePop.rimWidth * hole / reach)
+            let arc = 2 * .pi * hole / CGFloat(Self.segments) * 1.25
+            ForEach(0..<Self.segments, id: \.self) { i in
+                let angle = CGFloat(i) / CGFloat(Self.segments) * 2 * .pi
+                let at = CGPoint(x: p.x + hole * cos(angle), y: p.y + hole * sin(angle))
+                let onScreen = at.x > -60 && at.y > -60 && at.x < size.width + 60 && at.y < size.height + 60
+                let showing = tearing && onScreen
+                Color.clear
+                    .frame(width: Self.segment.width, height: Self.segment.height)
+                    .glassEffect(.clear, in: Capsule())
+                    .overlay { Capsule().stroke(.white.opacity(0.45), lineWidth: 1) }
+                    .scaleEffect(x: showing ? max(0.01, arc / Self.segment.width) : 0.05,
+                                 y: showing ? thickness / Self.segment.height : 0.05)
+                    .rotationEffect(.radians(angle + .pi / 2))
+                    .opacity(showing ? 1 : Self.parked)
+                    .position(showing ? at : p)
+            }
+            // The droplets, each a little glass bead, shown only while in flight.
+            ForEach(0..<BubblePop.dropCount, id: \.self) { i in
+                let d = time.map { BubblePop.droplet(i, time: $0, from: p, reach: reach, in: size) }
+                let flying = d?.visible == true
+                let bead = 2 * BubblePop.drops[i].size
+                Color.clear
+                    .frame(width: bead, height: bead)
+                    .glassEffect(.clear, in: Circle())
+                    .overlay { Circle().stroke(.white.opacity(0.5), lineWidth: 1) }
+                    .scaleEffect(flying ? d!.scale : 0.3)
+                    .opacity(flying ? 1 : Self.parked)
+                    .position(flying ? d!.center : p)
+            }
+        }
     }
 }
+
 
 /// The lock screen's cover flying between the small card and the big view: it moves and resizes
 /// together, settling with a little spring, its corners and shadow following along.
@@ -1087,12 +1127,18 @@ private struct CoverFlight {
     var toRadius: CGFloat
     var start: Date
     var length = CoverFlight.length
+    /// The small cover's glow colour, and how big the big cover is right now (smaller while paused):
+    /// the flight takes on the exact look of the cover it leaves and the one it lands as.
+    var glow: Color = .black
+    var bigScale: CGFloat = 1
     /// The same spring, and so the same timing, as the rest of the lock screen moving between its two
-    /// layouts: the cover and the card it lands in arrive together.
-    static var length: Double { LockMotion.duration }
+    /// layouts: the cover and the card it lands in arrive together. The flight lasts until the spring
+    /// has really settled (a spring's last per cent takes a while), so it lands exactly.
+    static var length: Double { LockMotion.duration * 1.45 }
     private static var spring: Spring { LockMotion.spring }
-    /// From this far through, the flying cover fades out as the real one fades in under it.
-    static let handOff = 0.7
+    /// When the real cover takes over: the flying one has landed exactly on it by then, so the swap is
+    /// invisible. (Swapping while it was still ~7% short showed two covers for a moment.)
+    static let handOff = 0.9
 
     /// The size gives a little as it seats into place (the position never overshoots).
     private static let sizeSpring = Spring(duration: 0.5, bounce: 0.12)
@@ -1100,8 +1146,10 @@ private struct CoverFlight {
     func cover(at date: Date, liveTo: CGRect?) -> some View {
         let t = min(1, max(0, date.timeIntervalSince(start) / length))
         let time = t * Self.length
-        let e = CGFloat(Self.spring.value(target: 1.0, time: time))       // where it is along its path
-        let es = CGFloat(Self.sizeSpring.value(target: 1.0, time: time))  // how far it has resized: a touch
+        // Both springs are scaled so they reach exactly 1 at the hand-off, then hold there.
+        let landAt = Self.handOff * Self.length
+        let e = min(1, CGFloat(Self.spring.value(target: 1.0, time: time) / Self.spring.value(target: 1.0, time: landAt)))
+        let es = time >= landAt ? 1 : CGFloat(Self.sizeSpring.value(target: 1.0, time: time) / Self.sizeSpring.value(target: 1.0, time: landAt))  // how far it has resized: a touch
                                                                           // ahead, with a soft give at the end
         let to = liveTo ?? self.to
         // A gentle arc rather than a straight slide: bowed upward, as if lifted and set down.
@@ -1116,10 +1164,12 @@ private struct CoverFlight {
         let w = max(1, from.width + (to.width - from.width) * es)
         let h = max(1, from.height + (to.height - from.height) * es)
         let r = fromRadius + (toRadius - fromRadius) * es
-        let fade = t < Self.handOff ? 1 : max(0, 1 - (t - Self.handOff) / (1 - Self.handOff))
+        // How far it has turned from the small cover's look into the big one's.
+        let bigness = toBig ? min(1, e) : 1 - min(1, e)
+        let bigWidth = toBig ? to.width : from.width
         // As it lands it takes on the look of the cover it becomes (the glass rim), so the hand-off
         // to the real one doesn't show.
-        let landing = max(0, min(1, (t - 0.45) / 0.35))
+        let landing = max(0, min(1, (t - 0.35) / 0.4))
         let rim = Prefs.d.bool(forKey: Prefs.lockGlassArt)
         // One picture, already at the size it ends up biggest, just scaled: nothing is redrawn as it
         // flies (resampling it at each size along the way is what made closing stutter).
@@ -1133,16 +1183,32 @@ private struct CoverFlight {
         .frame(width: w, height: h)
         .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
         .overlay {
+            // The real covers' glass edge and top highlight, so it lands looking just like them.
             if rim {
                 RoundedRectangle(cornerRadius: r, style: .continuous)
                     .strokeBorder(LinearGradient(colors: [.white.opacity(0.55), .white.opacity(0.05), .white.opacity(0.25)],
                                                  startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.2)
                     .opacity(landing)
+                RoundedRectangle(cornerRadius: r, style: .continuous)
+                    .fill(LinearGradient(colors: [.white.opacity(0.16), .clear], startPoint: .top, endPoint: .center))
+                    .opacity(landing)
             }
         }
-        // The shadow shrinks with it, down to the small card's soft one.
-        .shadow(color: .black.opacity(0.3), radius: 4 + 10 * min(1, w / 300), y: 2 + 4 * min(1, w / 300))
-        .opacity(fade)
+        // The small cover's coloured glow and the big cover's deep shadow, blending from one to the
+        // other along the way: the same values the real covers use, so the swap doesn't show.
+        .background {
+            RoundedRectangle(cornerRadius: r, style: .continuous)
+                .fill(glow.opacity(0.45))
+                .padding(0.12 * w * 0.25)
+                .blur(radius: 0.12 * w)
+                .offset(y: 0.05 * w)
+                .opacity(1 - bigness)
+            RoundedRectangle(cornerRadius: r, style: .continuous)
+                .fill(.black.opacity(0.45))
+                .blur(radius: 26 * bigScale * w / max(1, bigWidth))
+                .offset(y: 14 * bigScale * w / max(1, bigWidth))
+                .opacity(bigness)
+        }
         .position(x: x, y: y)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
