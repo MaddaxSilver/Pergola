@@ -322,7 +322,9 @@ struct LockScreenView: View {
             if let f = flight {
                 // Driven frame by frame, so it always flies the whole way.
                 TimelineView(.animation) { ctx in
-                    f.cover(at: ctx.date)
+                    // Going back to the card, it heads for wherever the card's thumbnail is right now,
+                    // since the card is still dropping into place too.
+                    f.cover(at: ctx.date, liveTo: f.toBig || model.ui.lockThumb.width <= 0 ? nil : model.ui.lockThumb)
                 }
                 .allowsHitTesting(false)
             }
@@ -364,15 +366,19 @@ struct LockScreenView: View {
         let thumb = model.ui.lockThumb.width > 0 ? model.ui.lockThumb
             : CGRect(x: size.width / 2 - 160, y: size.height * 0.7 - 70, width: 64, height: 64)
         let sharp = model.player.artwork.map { ArtResampler.image($0, pixels: max(art.width, art.height) * 2) }
-        let f = CoverFlight(image: sharp, from: toBig ? thumb : bigFrame, to: toBig ? bigFrame : thumb,
+        let f = CoverFlight(image: sharp, from: toBig ? thumb : bigFrame, to: toBig ? bigFrame : thumb, toBig: toBig,
                             fromRadius: toBig ? 13 : 12, toRadius: toBig ? 12 : 13, start: Date(),
                             length: CoverFlight.length * Self.slow)
         flight = f
         model.ui.lockArtFlying = true
+        // The real cover fades in under the flying one as it lands, rather than swapping in a frame.
+        DispatchQueue.main.asyncAfter(deadline: .now() + f.length * CoverFlight.handOff) {
+            guard flight?.start == f.start else { return }
+            withAnimation(.easeInOut(duration: f.length * (1 - CoverFlight.handOff))) { model.ui.lockArtFlying = false }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + f.length) {
             guard flight?.start == f.start else { return }
             flight = nil
-            model.ui.lockArtFlying = false
         }
     }
 
@@ -1076,34 +1082,43 @@ private struct CoverFlight {
     var image: NSImage?
     var from: CGRect
     var to: CGRect
+    var toBig: Bool
     var fromRadius: CGFloat
     var toRadius: CGFloat
     var start: Date
     var length = CoverFlight.length
-    static let length = 0.5
+    /// The same spring, and so the same timing, as the rest of the lock screen moving between its two
+    /// layouts: the cover and the card it lands in arrive together.
+    static let length = 0.65
+    private static let spring = Spring(duration: 0.65, bounce: 0.16)
+    /// From this far through, the flying cover fades out as the real one fades in under it.
+    static let handOff = 0.8
 
-    @ViewBuilder func cover(at date: Date) -> some View {
+    @ViewBuilder func cover(at date: Date, liveTo: CGRect?) -> some View {
         let t = min(1, max(0, date.timeIntervalSince(start) / length))
-        // A spring that settles with a touch of overshoot.
-        let e = 1 - exp(-7 * t) * cos(7.5 * t)
+        let e = CGFloat(Self.spring.value(target: 1.0, time: t * Self.length))
+        let to = liveTo ?? self.to
         let x = from.midX + (to.midX - from.midX) * e
         let y = from.midY + (to.midY - from.midY) * e
         let w = max(1, from.width + (to.width - from.width) * e)
         let h = max(1, from.height + (to.height - from.height) * e)
         let r = fromRadius + (toRadius - fromRadius) * e
+        let fade = t < Self.handOff ? 1 : max(0, 1 - (t - Self.handOff) / (1 - Self.handOff))
         // One picture, already at the size it ends up biggest, just scaled: nothing is redrawn as it
         // flies (resampling it at each size along the way is what made closing stutter).
         Group {
             if let image {
-                Image(nsImage: image).resizable().interpolation(.medium).aspectRatio(contentMode: .fill)
+                Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
             } else {
                 Color.gray.opacity(0.4)
             }
         }
         .frame(width: w, height: h)
         .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
-        .shadow(color: .black.opacity(0.3), radius: 14, y: 6)
+        // The shadow shrinks with it, down to the small card's soft one.
+        .shadow(color: .black.opacity(0.3), radius: 4 + 10 * min(1, w / 300), y: 2 + 4 * min(1, w / 300))
+        .opacity(fade)
         .position(x: x, y: y)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
