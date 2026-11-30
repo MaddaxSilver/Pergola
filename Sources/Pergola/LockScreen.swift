@@ -1094,19 +1094,36 @@ private struct CoverFlight {
     /// From this far through, the flying cover fades out as the real one fades in under it.
     static let handOff = 0.7
 
-    @ViewBuilder func cover(at date: Date, liveTo: CGRect?) -> some View {
+    /// The size gives a little as it seats into place (the position never overshoots).
+    private static let sizeSpring = Spring(duration: 0.5, bounce: 0.12)
+
+    func cover(at date: Date, liveTo: CGRect?) -> some View {
         let t = min(1, max(0, date.timeIntervalSince(start) / length))
-        let e = CGFloat(Self.spring.value(target: 1.0, time: t * Self.length))
+        let time = t * Self.length
+        let e = CGFloat(Self.spring.value(target: 1.0, time: time))       // where it is along its path
+        let es = CGFloat(Self.sizeSpring.value(target: 1.0, time: time))  // how far it has resized: a touch
+                                                                          // ahead, with a soft give at the end
         let to = liveTo ?? self.to
-        let x = from.midX + (to.midX - from.midX) * e
-        let y = from.midY + (to.midY - from.midY) * e
-        let w = max(1, from.width + (to.width - from.width) * e)
-        let h = max(1, from.height + (to.height - from.height) * e)
-        let r = fromRadius + (toRadius - fromRadius) * e
+        // A gentle arc rather than a straight slide: bowed upward, as if lifted and set down.
+        let a = CGPoint(x: from.midX, y: from.midY), b = CGPoint(x: to.midX, y: to.midY)
+        let dx = b.x - a.x, dy = b.y - a.y, len = max(1, hypot(dx, dy))
+        var n = CGPoint(x: -dy / len, y: dx / len)
+        if n.y > 0 { n = CGPoint(x: -n.x, y: -n.y) }
+        let bow = min(60, len * 0.12)
+        let c = CGPoint(x: (a.x + b.x) / 2 + n.x * bow, y: (a.y + b.y) / 2 + n.y * bow)
+        let x = (1 - e) * (1 - e) * a.x + 2 * (1 - e) * e * c.x + e * e * b.x
+        let y = (1 - e) * (1 - e) * a.y + 2 * (1 - e) * e * c.y + e * e * b.y
+        let w = max(1, from.width + (to.width - from.width) * es)
+        let h = max(1, from.height + (to.height - from.height) * es)
+        let r = fromRadius + (toRadius - fromRadius) * es
         let fade = t < Self.handOff ? 1 : max(0, 1 - (t - Self.handOff) / (1 - Self.handOff))
+        // As it lands it takes on the look of the cover it becomes (the glass rim), so the hand-off
+        // to the real one doesn't show.
+        let landing = max(0, min(1, (t - 0.45) / 0.35))
+        let rim = Prefs.d.bool(forKey: Prefs.lockGlassArt)
         // One picture, already at the size it ends up biggest, just scaled: nothing is redrawn as it
         // flies (resampling it at each size along the way is what made closing stutter).
-        Group {
+        return Group {
             if let image {
                 Image(nsImage: image).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
             } else {
@@ -1115,6 +1132,14 @@ private struct CoverFlight {
         }
         .frame(width: w, height: h)
         .clipShape(RoundedRectangle(cornerRadius: r, style: .continuous))
+        .overlay {
+            if rim {
+                RoundedRectangle(cornerRadius: r, style: .continuous)
+                    .strokeBorder(LinearGradient(colors: [.white.opacity(0.55), .white.opacity(0.05), .white.opacity(0.25)],
+                                                 startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.2)
+                    .opacity(landing)
+            }
+        }
         // The shadow shrinks with it, down to the small card's soft one.
         .shadow(color: .black.opacity(0.3), radius: 4 + 10 * min(1, w / 300), y: 2 + 4 * min(1, w / 300))
         .opacity(fade)
