@@ -1092,7 +1092,7 @@ private struct CoverFlight {
     static var length: Double { LockMotion.duration }
     private static var spring: Spring { LockMotion.spring }
     /// From this far through, the flying cover fades out as the real one fades in under it.
-    static let handOff = 0.8
+    static let handOff = 0.7
 
     @ViewBuilder func cover(at date: Date, liveTo: CGRect?) -> some View {
         let t = min(1, max(0, date.timeIntervalSince(start) / length))
@@ -1124,9 +1124,10 @@ private struct CoverFlight {
 }
 
 /// The lock screen moving between its small card and the big view: one spring for everything in it
-/// (the layouts, the glass player and the flying cover), so they all arrive together.
+/// (the layouts, the glass player and the flying cover), so they all arrive together. No bounce: it
+/// glides in and stops, rather than overshooting its place and springing back.
 enum LockMotion {
     static let duration = 0.55
-    static let spring = Spring(duration: duration, bounce: 0.16)
-    static var layouts: Animation { .spring(duration: duration, bounce: 0.16) }
+    static let spring = Spring(duration: duration, bounce: 0)
+    static var layouts: Animation { .spring(duration: duration, bounce: 0) }
 }
