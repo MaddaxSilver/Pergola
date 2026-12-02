@@ -304,13 +304,13 @@ struct LockScreenView: View {
                 TimelineView(.animation) { ctx in
                     let t = min(1, ctx.date.timeIntervalSince(p.start) / Self.popLength)
                     LockArtBackdrop(image: p.image)
-                        .modifier(BubblePop(t: t, coverShift: p.coverShift))
+                        .modifier(BubblePop(t: t))
                 }
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
             }
             // The bubble's glass: always here, parked until a pop plays (see `BubbleGlass`).
-            BubbleGlass(start: popping?.start, coverShift: popping?.coverShift ?? 0, slow: Self.slow)
+            BubbleGlass(start: popping?.start, slow: Self.slow)
                 .ignoresSafeArea()
             // Each layout lives in its own container that stops taking clicks the moment it's on its
             // way out: a closing big view keeps fading for a while, and its invisible cover sat right
@@ -999,20 +999,21 @@ extension View {
     }
 }
 
-/// The big view closing, like a file popping out of the tray: a clear glass bubble swells around
-/// where the album cover was, then bursts (the film vanishes, a soft ring flashes outward and glass
-/// droplets fly off its edge) while the background art fades away. Same timings as the tray.
+/// The big view closing: its background art pops like a file leaving the tray. The full-screen art
+/// gathers in from the edges into a round bubble of clear glass in the middle of the screen, the
+/// bubble swells for a moment, then bursts (the film vanishes, a soft ring flashes outward and glass
+/// droplets fly off its edge) and the art is gone. The swell and burst use the tray's timings.
 private struct BubblePop: ViewModifier {
     /// 0…1 through the whole pop.
     var t: CGFloat
-    /// How far left of the middle the cover was (it moves over when lyrics show).
-    var coverShift: CGFloat
 
+    /// The art pulling in from the screen's edges into the bubble.
+    static let gather = 0.2
     static var swell: Double { TrayPops.swell }
     static var burst: Double { TrayPops.burst }
     /// How long a droplet flies.
     static let dropLife = 0.34
-    static var length: Double { swell + max(burst, dropLife + 0.04) }
+    static var length: Double { gather + swell + max(burst, dropLife + 0.04) }
 
     /// The droplets: which way, a little delay, how big, how fast. Fixed, so every frame draws the same.
     static let dropCount = 20
@@ -1023,33 +1024,60 @@ private struct BubblePop: ViewModifier {
                 size: 3 + 5 * noise(f * 4.71), speed: 0.6 + 0.7 * noise(f * 9.37))
     }
 
-    /// The bubble's middle (where the big cover was) and its radius.
-    static func bubble(in size: CGSize, coverShift: CGFloat) -> (center: CGPoint, radius: CGFloat) {
-        let side = min(560, max(380, (size.width * 0.275).rounded()))
-        return (CGPoint(x: size.width / 2 + coverShift, y: size.height * 0.47), side / 2 + 34)
+    /// Where everything is at `time` into the pop, on a screen of `size`.
+    struct State {
+        var center: CGPoint
+        /// The bubble's radius now (while gathering, the circle the art still fills).
+        var radius: CGFloat
+        /// Its settled radius, the size its glass is built at.
+        var bubble: CGFloat
+        var gathered: CGFloat   // 0…1 through the gather
+        var swelling: CGFloat   // 0…1 through the swell
+        var bursting: CGFloat   // 0…1 through the burst
+        var hasBurst: Bool
+        var artScale: CGFloat
+        var artOpacity: Double
+    }
+
+    static func state(time: Double, size: CGSize) -> State {
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        let full = hypot(size.width, size.height) / 2 + 20
+        let R = min(size.width, size.height) * 0.27
+        let g = min(1, max(0, time / gather))
+        let ge = g < 0.5 ? 4 * g * g * g : 1 - pow(-2 * g + 2, 3) / 2 // ease in and out
+        let s = min(1, max(0, (time - gather) / swell))
+        let back = 1 + 2.2 * pow(s - 1, 3) + 1.2 * pow(s - 1, 2) // ease out, overshooting
+        let b = min(1, max(0, (time - gather - swell) / burst))
+        let hasBurst = time >= gather + swell
+        let radius = g < 1 ? full + (R - full) * ge : R * (1 + 0.08 * back + 0.04 * b)
+        return State(center: center, radius: radius, bubble: R, gathered: g, swelling: s, bursting: b, hasBurst: hasBurst,
+                     artScale: 1 - 0.18 * ge, artOpacity: hasBurst ? max(0, 1 - Double(b) * 3) : 1)
     }
 
     func body(content: Content) -> some View {
-        let time = t * Self.length
-        let s = min(1, time / Self.swell)
-        let b = max(0, min(1, (time - Self.swell) / Self.burst))
-        let back = 1 + 2.2 * pow(s - 1, 3) + 1.2 * pow(s - 1, 2) // ease out, overshooting
-        // The art leans in with the swell, then fades away as the bubble bursts.
-        content
-            .scaleEffect(1 + 0.015 * back + 0.03 * b)
-            .opacity(1 - b * (2 - b))
+        GeometryReader { geo in
+            let st = Self.state(time: t * Self.length, size: geo.size)
+            content
+                .scaleEffect(st.artScale, anchor: .center)
+                .mask {
+                    Circle()
+                        .frame(width: 2 * st.radius, height: 2 * st.radius)
+                        .position(st.center)
+                }
+                .opacity(st.artOpacity)
+        }
     }
 }
 
-/// The glass of the tray-style bubble: the bubble itself, a soft flash ring and the droplets.
+/// The glass of the background art's bubble: the bubble itself, a soft flash ring and the droplets.
 ///
 /// It's always part of the lock screen, hidden until a pop plays, and every piece is a fixed size
-/// that's only moved, scaled and faded: making glass, or reshaping it, mid-animation froze the screen.
+/// that's only moved, scaled and faded (making glass, or reshaping it, mid-animation froze the
+/// screen). The bubble's glass shows only once the art has gathered to about bubble size, never
+/// screen-sized.
 private struct BubbleGlass: View {
     /// When the current pop started, or nil when none is playing.
     var start: Date?
-    /// How far left of the middle the cover was.
-    var coverShift: CGFloat
     /// Slow motion, for checking (`PERGOLA_LOCK_SLOW`).
     var slow: Double
 
@@ -1064,18 +1092,16 @@ private struct BubbleGlass: View {
     }
 
     private func pieces(time: Double?, size: CGSize) -> some View {
-        let (c, R) = BubblePop.bubble(in: size, coverShift: coverShift)
         let playing = time != nil
         let tm = time ?? 0
-        let s = min(1, tm / BubblePop.swell)
-        let b = max(0, min(1, (tm - BubblePop.swell) / BubblePop.burst))
-        let bursting = playing && tm >= BubblePop.swell
-        let back = 1 + 2.2 * pow(s - 1, 3) + 1.2 * pow(s - 1, 2)
+        let st = BubblePop.state(time: tm, size: size)
+        let built = st.bubble * 1.15 // the glass is built a little bigger than the settled bubble
+        let scale = st.radius / built
+        // Fades in as the art closes in on bubble size, and the film is gone in the first moments of the burst.
+        let glassOpacity: Double = !playing ? 0 : st.hasBurst ? max(0, 1 - Double(st.bursting) * 6) : min(1, max(0, Double(1.35 - scale) / 0.35))
         return ZStack(alignment: .topLeading) {
-            // The bubble: clear glass swelling around the cover, its rim and a highlight catching the
-            // light; the film is gone in the first moments of the burst.
             Color.clear
-                .frame(width: 2 * R, height: 2 * R)
+                .frame(width: 2 * built, height: 2 * built)
                 .glassEffect(.clear, in: Circle())
                 .overlay {
                     Circle().stroke(.white.opacity(0.35), lineWidth: 1.5)
@@ -1083,35 +1109,35 @@ private struct BubbleGlass: View {
                     Circle()
                         .trim(from: 0.55, to: 0.72)
                         .stroke(.white.opacity(0.35), style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                        .padding(R * 0.12)
+                        .padding(built * 0.12)
                         .blur(radius: 1.5)
                 }
-                .scaleEffect(bursting ? 1 + 0.06 * b : 0.55 + 0.45 * back)
-                .opacity(!playing ? 0 : bursting ? max(0, 1 - b * 6) : min(1, s * 1.5))
-                .position(c)
+                .scaleEffect(scale)
+                .opacity(glassOpacity)
+                .position(st.center)
             // A soft ring flashing outward as it bursts.
             Circle()
                 .stroke(.white, lineWidth: 2)
-                .frame(width: 2 * R, height: 2 * R)
-                .scaleEffect(1 + 0.35 * b)
-                .opacity(bursting ? 0.55 * (1 - b) * (1 - b) : 0)
-                .position(c)
+                .frame(width: 2 * built, height: 2 * built)
+                .scaleEffect(scale * (1 + 0.35 * st.bursting))
+                .opacity(playing && st.hasBurst ? 0.55 * Double((1 - st.bursting) * (1 - st.bursting)) : 0)
+                .position(st.center)
             // Glass droplets flung off the bubble's edge, slowing, falling a little and shrinking.
             ForEach(0..<BubblePop.dropCount, id: \.self) { i in
                 let d = BubblePop.drops[i]
-                let age = tm - BubblePop.swell - d.delay
+                let age = tm - BubblePop.gather - BubblePop.swell - d.delay
                 let k = max(0, min(1, age / BubblePop.dropLife))
-                let flying = bursting && age >= 0 && age < BubblePop.dropLife
-                let travel = R * 0.55 * d.speed * (1 - (1 - k) * (1 - k))
-                let x = c.x + cos(d.angle) * (R + travel)
-                let y = c.y + sin(d.angle) * (R + travel) + 50 * k * k
+                let flying = playing && age >= 0 && age < BubblePop.dropLife
+                let travel = st.bubble * 0.55 * d.speed * (1 - (1 - k) * (1 - k))
+                let from = st.bubble * 1.08
                 Color.clear
                     .frame(width: 2 * d.size, height: 2 * d.size)
                     .glassEffect(.clear, in: Circle())
                     .overlay { Circle().stroke(.white.opacity(0.5), lineWidth: 1) }
                     .scaleEffect(1 - 0.5 * k)
                     .opacity(flying ? 1 - k * k : 0)
-                    .position(x: x, y: y)
+                    .position(x: st.center.x + cos(d.angle) * (from + travel),
+                              y: st.center.y + sin(d.angle) * (from + travel) + 50 * k * k)
             }
         }
     }
