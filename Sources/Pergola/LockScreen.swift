@@ -1002,17 +1002,18 @@ extension View {
 /// The big view closing: its background art pops like a file leaving the tray. The full-screen art
 /// gathers in from the edges into a round bubble of clear glass in the middle of the screen, the
 /// bubble swells for a moment, then bursts (the film vanishes, a soft ring flashes outward and glass
-/// droplets fly off its edge) and the art is gone. The swell and burst use the tray's timings.
+/// droplets fly off its edge) and the art is gone. About half a second in all.
 private struct BubblePop: ViewModifier {
     /// 0…1 through the whole pop.
     var t: CGFloat
 
     /// The art pulling in from the screen's edges into the bubble.
-    static let gather = 0.2
-    static var swell: Double { TrayPops.swell }
-    static var burst: Double { TrayPops.burst }
+    static let gather = 0.15
+    /// The bubble's puff and its burst: a touch quicker than the tray's.
+    static let swell = 0.09
+    static let burst = 0.24
     /// How long a droplet flies.
-    static let dropLife = 0.34
+    static let dropLife = 0.27
     static var length: Double { gather + swell + max(burst, dropLife + 0.04) }
 
     /// The droplets: which way, a little delay, how big, how fast. Fixed, so every frame draws the same.
