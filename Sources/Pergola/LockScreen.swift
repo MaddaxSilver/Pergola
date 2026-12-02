@@ -69,6 +69,13 @@ enum SkyLight {
     }
 }
 
+/// The lock screen's SwiftUI host. Its window is never the focused one (on the lock screen the
+/// password field keeps focus), and AppKit then treated a click as only bringing the window forward
+/// rather than pressing what's under it, so the album art often ignored taps.
+final class LockHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 // MARK: - Controller
 
 /// Shows Pergola's lock-screen widgets while the Mac is locked, plays the lock/unlock sounds,
@@ -210,7 +217,7 @@ final class LockScreenController {
         w.ignoresMouseEvents = false
         // The window is always the whole screen. SwiftUI mustn't size it to its content: it shrank it
         // to nothing, leaving nothing on the lock screen to tap.
-        let host = NSHostingView(rootView: LockScreenView().environment(model))
+        let host = LockHostingView(rootView: LockScreenView().environment(model))
         host.sizingOptions = []
         w.contentView = host
         window = w
@@ -303,23 +310,33 @@ struct LockScreenView: View {
                 .allowsHitTesting(false)
             }
             // The bubble's glass: always here, parked until a pop plays (see `BubbleGlass`).
-            BubbleGlass(start: popping?.start, slow: Self.slow)
+            BubbleGlass(start: popping?.start, coverShift: popping?.coverShift ?? 0, slow: Self.slow)
                 .ignoresSafeArea()
-            if big {
-                // Closing the big view pops the art behind it like a bubble: the popping copy above
-                // takes its place in the same frame.
-                LockArtBackdrop(image: model.player.artwork)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                    .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.3)), removal: .identity))
-                LockBigArtView(ns: lockNS)
-                    .scaleEffect(entered ? 1 : 0.9)
-                    .opacity(entered ? 1 : 0)
-                    .transition(.opacity)
-            } else {
-                standard
-                    .transition(.opacity)
+            // Each layout lives in its own container that stops taking clicks the moment it's on its
+            // way out: a closing big view keeps fading for a while, and its invisible cover sat right
+            // over the small card's, swallowing the tap that should reopen it.
+            ZStack {
+                if big {
+                    // Closing the big view pops the art behind it like a bubble: the popping copy above
+                    // takes its place in the same frame.
+                    LockArtBackdrop(image: model.player.artwork)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                        .transition(.asymmetric(insertion: .opacity.animation(.easeOut(duration: 0.3)), removal: .identity))
+                    LockBigArtView(ns: lockNS)
+                        .scaleEffect(entered ? 1 : 0.9)
+                        .opacity(entered ? 1 : 0)
+                        .transition(.opacity)
+                }
             }
+            .allowsHitTesting(big)
+            ZStack {
+                if !big {
+                    standard
+                        .transition(.opacity)
+                }
+            }
+            .allowsHitTesting(!big)
         }
         .overlay {
             if let f = flight {
@@ -652,11 +669,17 @@ struct LockBigArtView: View {
 
     private var sideControls: some View {
         VStack(spacing: 8) {
-            sideButton("arrow.down.right.and.arrow.up.left", active: false, help: "Smaller") {
+            // A real button: this one takes its own view away (it closes the big view), and the tap
+            // gesture used for the lyrics button then swallowed the next click (the album art's).
+            Button {
                 // Explicitly animated: a tap here doesn't carry the root's animation, and without it
                 // the big view vanished in one frame instead of the cover shrinking back into its card.
                 withAnimation(LockMotion.layouts) { model.ui.lockBig = false }
+            } label: {
+                LockSideButton.face("arrow.down.right.and.arrow.up.left", active: false)
             }
+            .buttonStyle(PressStyle())
+            .help("Smaller")
             sideButton("quote.bubble.fill", active: lyricsOn, help: "Lyrics") {
                 lyricsOn.toggle()
             }
@@ -681,7 +704,8 @@ private struct LockSideButton: View {
     var action: () -> Void
     @GestureState private var pressed = false
 
-    var body: some View {
+    /// The button's look (shared with the Smaller button, which is a real `Button`).
+    static func face(_ symbol: String, active: Bool) -> some View {
         Image(systemName: symbol)
             .font(.system(size: 18, weight: .bold))
             .foregroundStyle(active ? .black : .white.opacity(0.9))
@@ -696,6 +720,10 @@ private struct LockSideButton: View {
                 }
             }
             .contentShape(Circle())
+    }
+
+    var body: some View {
+        Self.face(symbol, active: active)
             // The same squeeze as Pergola's other buttons, on its own spring.
             .animation(.spring(response: 0.22, dampingFraction: 0.6)) {
                 $0.scaleEffect(pressed ? 0.84 : 1).opacity(pressed ? 0.75 : 1)
@@ -703,7 +731,9 @@ private struct LockSideButton: View {
             .gesture(DragGesture(minimumDistance: 0)
                 .updating($pressed) { _, state, _ in state = true }
                 .onEnded { value in
-                    // Like a button: it counts if the pointer is let go still on it.
+                    // Like a button: it counts if the pointer is let go still on it. (Only for buttons
+                    // that stay on screen: one that takes its own view away leaves the gesture behind
+                    // to swallow the next click, so Smaller is a real Button.)
                     if hypot(value.location.x - 21, value.location.y - 21) <= 26 { action() }
                 })
             .accessibilityElement()
@@ -969,90 +999,57 @@ extension View {
     }
 }
 
-/// The big view closing: its background art breaks like a soap bubble. It swells a touch and catches
-/// the light, then tears open in the middle of the screen. The hole races out to the edges; its torn
-/// edge is a rim of liquid glass that throws glass droplets off as it goes, and the lock screen shows
-/// through behind.
+/// The big view closing, like a file popping out of the tray: a clear glass bubble swells around
+/// where the album cover was, then bursts (the film vanishes, a soft ring flashes outward and glass
+/// droplets fly off its edge) while the background art fades away. Same timings as the tray.
 private struct BubblePop: ViewModifier {
     /// 0…1 through the whole pop.
     var t: CGFloat
-    /// How far left of the middle the cover was (it moves over when lyrics show). Unused: it tears
-    /// from the middle of the screen.
+    /// How far left of the middle the cover was (it moves over when lyrics show).
     var coverShift: CGFloat
 
-    static let swell = 0.1
-    /// How long the hole takes to reach the far corners.
-    static let tear = 0.3
+    static var swell: Double { TrayPops.swell }
+    static var burst: Double { TrayPops.burst }
     /// How long a droplet flies.
-    static let dropLife = 0.24
-    static var length: Double { swell + tear + dropLife }
+    static let dropLife = 0.34
+    static var length: Double { swell + max(burst, dropLife + 0.04) }
 
-    /// The droplets the rim throws off: which way, when (as a share of the tear), how big, how fast.
-    /// Fixed, so every frame draws the same ones.
-    static let dropCount = 24
-    static let drops: [(angle: CGFloat, when: CGFloat, size: CGFloat, speed: CGFloat)] = (0..<Self.dropCount).map { i in
+    /// The droplets: which way, a little delay, how big, how fast. Fixed, so every frame draws the same.
+    static let dropCount = 20
+    static let drops: [(angle: CGFloat, delay: Double, size: CGFloat, speed: CGFloat)] = (0..<dropCount).map { i in
         func noise(_ x: CGFloat) -> CGFloat { let v = sin(x) * 43758.5453; return v - floor(v) }
         let f = CGFloat(i)
-        return (angle: noise(f * 12.99) * 2 * .pi, when: noise(f * 78.23) * 0.92,
-                size: 3.5 + 7 * noise(f * 4.71), speed: 0.5 + noise(f * 9.37))
+        return (angle: (f + noise(f * 12.99) * 0.6) / CGFloat(dropCount) * 2 * .pi, delay: Double(noise(f * 78.23)) * 0.04,
+                size: 3 + 5 * noise(f * 4.71), speed: 0.6 + 0.7 * noise(f * 9.37))
+    }
+
+    /// The bubble's middle (where the big cover was) and its radius.
+    static func bubble(in size: CGSize, coverShift: CGFloat) -> (center: CGPoint, radius: CGFloat) {
+        let side = min(560, max(380, (size.width * 0.275).rounded()))
+        return (CGPoint(x: size.width / 2 + coverShift, y: size.height * 0.47), side / 2 + 34)
     }
 
     func body(content: Content) -> some View {
         let time = t * Self.length
         let s = min(1, time / Self.swell)
-        let u = max(0, min(1, (time - Self.swell) / Self.tear)) // how far the tear has gone
+        let b = max(0, min(1, (time - Self.swell) / Self.burst))
         let back = 1 + 2.2 * pow(s - 1, 3) + 1.2 * pow(s - 1, 2) // ease out, overshooting
+        // The art leans in with the swell, then fades away as the bubble bursts.
         content
-            .scaleEffect(1 + 0.025 * back)
-            .brightness(0.08 * s * (1 - u))
-            .mask {
-                GeometryReader { geo in
-                    let (p, reach) = Self.tearGeometry(geo.size)
-                    let hole = reach * pow(u, 0.8)
-                    Path { path in
-                        path.addRect(CGRect(origin: .zero, size: geo.size).insetBy(dx: -40, dy: -40))
-                        path.addEllipse(in: CGRect(x: p.x - hole, y: p.y - hole, width: 2 * hole, height: 2 * hole))
-                    }
-                    .fill(style: FillStyle(eoFill: true))
-                }
-            }
-    }
-
-    /// How thick the rim's glass is when the hole has reached the far corners.
-    static let rimWidth: CGFloat = 40
-
-    /// Where droplet `i` is at `time`: it leaves the rim as it passes and flies on outward, slowing,
-    /// falling and shrinking as it goes.
-    static func droplet(_ i: Int, time: Double, from p: CGPoint, reach: CGFloat, in size: CGSize)
-        -> (center: CGPoint, scale: CGFloat, visible: Bool) {
-        let d = drops[i]
-        let release = swell + tear * Double(d.when)
-        let age = time - release
-        let k = max(0, min(1, age / dropLife))
-        let from = reach * pow(d.when, 0.8)
-        let start = CGPoint(x: p.x + from * cos(d.angle), y: p.y + from * sin(d.angle))
-        let onScreen = start.x > -20 && start.y > -20 && start.x < size.width + 20 && start.y < size.height + 20
-        let travel = 150 * d.speed * (1 - (1 - k) * (1 - k))
-        let at = CGPoint(x: start.x + cos(d.angle) * travel, y: start.y + sin(d.angle) * travel + 60 * k * k)
-        return (at, 1 - 0.6 * k, onScreen && age >= 0 && age < dropLife)
-    }
-
-    /// Where it tears (the middle of the screen) and how far the hole must grow to clear the screen.
-    static func tearGeometry(_ size: CGSize) -> (CGPoint, CGFloat) {
-        let p = CGPoint(x: size.width / 2, y: size.height / 2)
-        return (p, hypot(size.width, size.height) / 2 + 30)
+            .scaleEffect(1 + 0.015 * back + 0.03 * b)
+            .opacity(1 - b * (2 - b))
     }
 }
 
-/// The liquid glass of the bubble breaking: the torn rim and the droplets it throws off.
+/// The glass of the tray-style bubble: the bubble itself, a soft flash ring and the droplets.
 ///
-/// It's always part of the lock screen, parked out of sight (shrunk to nothing and all but
-/// transparent) until a pop needs it. Creating the ~25 pieces of glass when the bubble started to
-/// tear froze everything for about 150 ms, so the cover and the art jumped ahead afterwards; now
-/// the pop only reveals and moves glass that already exists.
+/// It's always part of the lock screen, hidden until a pop plays, and every piece is a fixed size
+/// that's only moved, scaled and faded: making glass, or reshaping it, mid-animation froze the screen.
 private struct BubbleGlass: View {
     /// When the current pop started, or nil when none is playing.
     var start: Date?
+    /// How far left of the middle the cover was.
+    var coverShift: CGFloat
     /// Slow motion, for checking (`PERGOLA_LOCK_SLOW`).
     var slow: Double
 
@@ -1066,55 +1063,59 @@ private struct BubbleGlass: View {
         .allowsHitTesting(false)
     }
 
-    /// The parked look: present but hidden (it costs nothing hidden; near-invisible glass was still drawn).
-    private static let parked = 0.0
-    /// The rim's glass segments, and the size each is built at (then only scaled and turned).
-    private static let segments = 40
-    private static let segment = CGSize(width: 120, height: 30)
-
     private func pieces(time: Double?, size: CGSize) -> some View {
-        let (p, reach) = BubblePop.tearGeometry(size)
-        let u = time.map { max(0, min(1, ($0 - BubblePop.swell) / BubblePop.tear)) } ?? 0
-        let hole = reach * pow(u, 0.8)
-        let tearing = time != nil && u > 0 && u < 1
+        let (c, R) = BubblePop.bubble(in: size, coverShift: coverShift)
+        let playing = time != nil
+        let tm = time ?? 0
+        let s = min(1, tm / BubblePop.swell)
+        let b = max(0, min(1, (tm - BubblePop.swell) / BubblePop.burst))
+        let bursting = playing && tm >= BubblePop.swell
+        let back = 1 + 2.2 * pow(s - 1, 3) + 1.2 * pow(s - 1, 2)
         return ZStack(alignment: .topLeading) {
-            // The torn rim: a ring of small glass segments riding outward on the edge of the hole, thicker
-            // as it opens, like a bubble's rim gathering the film. (One glass ring the size of the whole
-            // tear, ~2100 pt square, froze the screen for ~150 ms each time it appeared.)
-            let thickness = max(6, BubblePop.rimWidth * hole / reach)
-            let arc = 2 * .pi * hole / CGFloat(Self.segments) * 1.25
-            ForEach(0..<Self.segments, id: \.self) { i in
-                let angle = CGFloat(i) / CGFloat(Self.segments) * 2 * .pi
-                let at = CGPoint(x: p.x + hole * cos(angle), y: p.y + hole * sin(angle))
-                let onScreen = at.x > -60 && at.y > -60 && at.x < size.width + 60 && at.y < size.height + 60
-                let showing = tearing && onScreen
-                Color.clear
-                    .frame(width: Self.segment.width, height: Self.segment.height)
-                    .glassEffect(.clear, in: Capsule())
-                    .overlay { Capsule().stroke(.white.opacity(0.45), lineWidth: 1) }
-                    .scaleEffect(x: showing ? max(0.01, arc / Self.segment.width) : 0.05,
-                                 y: showing ? thickness / Self.segment.height : 0.05)
-                    .rotationEffect(.radians(angle + .pi / 2))
-                    .opacity(showing ? 1 : Self.parked)
-                    .position(showing ? at : p)
-            }
-            // The droplets, each a little glass bead, shown only while in flight.
+            // The bubble: clear glass swelling around the cover, its rim and a highlight catching the
+            // light; the film is gone in the first moments of the burst.
+            Color.clear
+                .frame(width: 2 * R, height: 2 * R)
+                .glassEffect(.clear, in: Circle())
+                .overlay {
+                    Circle().stroke(.white.opacity(0.35), lineWidth: 1.5)
+                    // A faint crescent of light along the top left, like a soap bubble catching it.
+                    Circle()
+                        .trim(from: 0.55, to: 0.72)
+                        .stroke(.white.opacity(0.35), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                        .padding(R * 0.12)
+                        .blur(radius: 1.5)
+                }
+                .scaleEffect(bursting ? 1 + 0.06 * b : 0.55 + 0.45 * back)
+                .opacity(!playing ? 0 : bursting ? max(0, 1 - b * 6) : min(1, s * 1.5))
+                .position(c)
+            // A soft ring flashing outward as it bursts.
+            Circle()
+                .stroke(.white, lineWidth: 2)
+                .frame(width: 2 * R, height: 2 * R)
+                .scaleEffect(1 + 0.35 * b)
+                .opacity(bursting ? 0.55 * (1 - b) * (1 - b) : 0)
+                .position(c)
+            // Glass droplets flung off the bubble's edge, slowing, falling a little and shrinking.
             ForEach(0..<BubblePop.dropCount, id: \.self) { i in
-                let d = time.map { BubblePop.droplet(i, time: $0, from: p, reach: reach, in: size) }
-                let flying = d?.visible == true
-                let bead = 2 * BubblePop.drops[i].size
+                let d = BubblePop.drops[i]
+                let age = tm - BubblePop.swell - d.delay
+                let k = max(0, min(1, age / BubblePop.dropLife))
+                let flying = bursting && age >= 0 && age < BubblePop.dropLife
+                let travel = R * 0.55 * d.speed * (1 - (1 - k) * (1 - k))
+                let x = c.x + cos(d.angle) * (R + travel)
+                let y = c.y + sin(d.angle) * (R + travel) + 50 * k * k
                 Color.clear
-                    .frame(width: bead, height: bead)
+                    .frame(width: 2 * d.size, height: 2 * d.size)
                     .glassEffect(.clear, in: Circle())
                     .overlay { Circle().stroke(.white.opacity(0.5), lineWidth: 1) }
-                    .scaleEffect(flying ? d!.scale : 0.3)
-                    .opacity(flying ? 1 : Self.parked)
-                    .position(flying ? d!.center : p)
+                    .scaleEffect(1 - 0.5 * k)
+                    .opacity(flying ? 1 - k * k : 0)
+                    .position(x: x, y: y)
             }
         }
     }
 }
-
 
 /// The lock screen's cover flying between the small card and the big view: it moves and resizes
 /// together, settling with a little spring, its corners and shadow following along.
